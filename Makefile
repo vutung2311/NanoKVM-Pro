@@ -48,6 +48,8 @@ TOOLCHAIN_INI   ?= $(SUPPORT_DIR)/toolchains/toolchain.ini
 CROSS_CC        ?= $(shell $(BUILD_PYTHON) $(SUPPORT_DIR)/scripts/getconfig.py $(TOOLCHAIN_INI) toolchain cc 2>/dev/null)
 PREVIEW_SHIM_SRC ?= $(SUPPORT_DIR)/native/preview_on_demand/preview_on_demand.c
 PREVIEW_SHIM    ?= $(DIST_DIR)/native/libpreview_on_demand.so
+VENC_VUI_SHIM_SRC ?= $(SUPPORT_DIR)/native/venc_vui/venc_vui.c
+VENC_VUI_SHIM     ?= $(DIST_DIR)/native/libvenc_vui.so
 
 # Image Compression Configuration (Multi-Threaded XZ)
 XZ_THREADS          ?= 0
@@ -159,8 +161,8 @@ server: $(TOOLCHAIN_INI)
 	@cd $(SERVER_DIR) && VERSION="$(VERSION)" ./build.sh
 	@echo -e "$(GREEN)[✓] NanoKVM-Server built successfully: $(SERVER_DIR)/NanoKVM-Server$(RESET)"
 
-## Cross-compile the LCD preview shim preloaded into kvm_vin and kvm_ui
-native: $(PREVIEW_SHIM)
+## Cross-compile the LCD preview and VENC VUI shims
+native: $(PREVIEW_SHIM) $(VENC_VUI_SHIM)
 
 $(PREVIEW_SHIM): $(PREVIEW_SHIM_SRC) $(TOOLCHAIN_INI)
 	@echo -e "$(CYAN)==> Building libpreview_on_demand.so (ARM64 toolchain)...$(RESET)"
@@ -171,6 +173,16 @@ $(PREVIEW_SHIM): $(PREVIEW_SHIM_SRC) $(TOOLCHAIN_INI)
 	@mkdir -p $(dir $@)
 	@$(CROSS_CC) -O2 -Wall -Wextra -Werror -fPIC -shared -o $@ $< -ldl -lpthread
 	@echo -e "$(GREEN)[✓] Preview shim built: $@$(RESET)"
+
+$(VENC_VUI_SHIM): $(VENC_VUI_SHIM_SRC) $(TOOLCHAIN_INI)
+	@echo -e "$(CYAN)==> Building libvenc_vui.so (ARM64 toolchain)...$(RESET)"
+	@if [ -z "$(CROSS_CC)" ] || ! command -v "$(CROSS_CC)" >/dev/null 2>&1; then \
+		echo -e "$(RED)Error: cross compiler not found ($(CROSS_CC)); run 'make setup-tooling'.$(RESET)"; \
+		exit 1; \
+	fi
+	@mkdir -p $(dir $@)
+	@$(CROSS_CC) -O2 -Wall -Wextra -Werror -fPIC -shared -o $@ $< -ldl
+	@echo -e "$(GREEN)[✓] VENC VUI shim built: $@$(RESET)"
 
 $(TOOLCHAIN_INI):
 	@echo -e "$(YELLOW)[!] ARM64 cross-toolchain configuration not found ($(TOOLCHAIN_INI)).$(RESET)"
@@ -215,6 +227,7 @@ deb: server client native
 	@mkdir -p $(SUPPORT_DIR)/packages/nanokvmpro/kvmapp/server/web
 	@rm -rf $(SUPPORT_DIR)/packages/nanokvmpro/kvmapp/server/web/*
 	@cp -r $(WEB_DIR)/dist/* $(SUPPORT_DIR)/packages/nanokvmpro/kvmapp/server/web/
+	@install -D -m 644 $(VENC_VUI_SHIM) $(SUPPORT_DIR)/packages/nanokvmpro/kvmapp/lib/libvenc_vui.so
 	@chmod -R 755 $(SUPPORT_DIR)/packages/nanokvmpro/kvmapp/scripts/*.sh 2>/dev/null || true
 	@dpkg-deb --root-owner-group -b $(SUPPORT_DIR)/packages/nanokvmpro $(APP_DIR)/nanokvmpro_$(VERSION)_arm64.deb
 	@cp -f $(APP_DIR)/nanokvmpro_$(VERSION)_arm64.deb $(DIST_DIR)/
