@@ -10,6 +10,7 @@ import (
 	"github.com/pion/webrtc/v4/pkg/media/samplebuilder"
 
 	"runtime"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -20,58 +21,59 @@ import (
 
 func NewWebRTCManager() *WebRTCManager {
 	m := &WebRTCManager{
-		tracks:       make(map[*websocket.Conn]*Track),
+		clients:      make(map[*websocket.Conn]*Client),
 		videoSending: 0,
 		audioSending: 0,
+		videoStatus:  0,
 	}
-	m.updateTrackSnapshotLocked()
+	m.updateClientSnapshotLocked()
 
 	return m
 }
 
-func (m *WebRTCManager) AddTrack(ws *websocket.Conn, track *Track) {
-	track.updateExtension()
+func (m *WebRTCManager) AddClient(ws *websocket.Conn, client *Client) {
+	client.track.updateExtension()
 
 	m.mutex.Lock()
-	m.tracks[ws] = track
-	count := m.updateTrackSnapshotLocked()
+	m.clients[ws] = client
+	count := m.updateClientSnapshotLocked()
 	m.mutex.Unlock()
 
 	common.GetKvmVision().SetStreamType(common.STREAM_TYPE_H265_WEBRTC)
 
-	log.Debugf("added track %s, total tracks: %d", ws.RemoteAddr(), count)
+	log.Debugf("added client %s, total clients: %d", ws.RemoteAddr(), count)
 }
 
-func (m *WebRTCManager) RemoveTrack(ws *websocket.Conn) {
+func (m *WebRTCManager) RemoveClient(ws *websocket.Conn) {
 	m.mutex.Lock()
-	delete(m.tracks, ws)
-	count := m.updateTrackSnapshotLocked()
+	delete(m.clients, ws)
+	count := m.updateClientSnapshotLocked()
 	m.mutex.Unlock()
 
-	log.Debugf("removed track %s, total tracks: %d", ws.RemoteAddr(), count)
+	log.Debugf("removed client %s, total clients: %d", ws.RemoteAddr(), count)
 }
 
-func (m *WebRTCManager) GetTrackCount() int {
-	return len(m.getTracks())
+func (m *WebRTCManager) GetClientCount() int {
+	return len(m.getClients())
 }
 
-func (m *WebRTCManager) updateTrackSnapshotLocked() int {
-	tracks := make([]*Track, 0, len(m.tracks))
-	for _, track := range m.tracks {
-		tracks = append(tracks, track)
+func (m *WebRTCManager) updateClientSnapshotLocked() int {
+	clients := make([]*Client, 0, len(m.clients))
+	for _, client := range m.clients {
+		clients = append(clients, client)
 	}
-	m.trackSnapshot.Store(&tracks)
+	m.clientSnapshot.Store(&clients)
 
-	return len(tracks)
+	return len(clients)
 }
 
-func (m *WebRTCManager) getTracks() []*Track {
-	tracks := m.trackSnapshot.Load()
-	if tracks == nil {
+func (m *WebRTCManager) getClients() []*Client {
+	clients := m.clientSnapshot.Load()
+	if clients == nil {
 		return nil
 	}
 
-	return *tracks
+	return *clients
 }
 
 func (m *WebRTCManager) StartVideoStream() {
@@ -100,18 +102,20 @@ func (m *WebRTCManager) sendVideoStream() {
 
 	screen := common.GetScreen()
 	vision := common.GetKvmVision()
+	m.updateStatus(0)
 
 	pacer := stream.NewReadPacer()
 
 	startTime := time.Now()
 
 	for {
-		if m.GetTrackCount() == 0 {
+		if m.GetClientCount() == 0 {
 			log.Debugf("stop sending h265 stream")
 			return
 		}
 
 		if vision.StreamType != common.STREAM_TYPE_H265_WEBRTC {
+			m.updateStatus(-4)
 			pacer.Idle()
 			continue
 		}
@@ -119,6 +123,8 @@ func (m *WebRTCManager) sendVideoStream() {
 		params := screen.Check()
 		readStart := time.Now()
 		data, result := vision.ReadH265(params.Width, params.Height, params.BitRate)
+		m.updateStatus(result)
+
 		if result < 0 || len(data) == 0 {
 			pacer.Missed(time.Since(readStart))
 			continue
@@ -133,13 +139,14 @@ func (m *WebRTCManager) sendVideoStream() {
 			Duration: timestamp,
 		}
 
-		tracks := m.getTracks()
-		for _, track := range tracks {
-			track.writeVideo(sample)
+		isKeyframe := result == 7
+		clients := m.getClients()
+		for _, client := range clients {
+			client.track.writeVideo(sample, isKeyframe, params.Width, params.Height)
 		}
 
 		stream.GetFrameRateCounter().Update()
-		stream.GetFpsGovernor().NoteFrame(len(data), result == 7)
+		stream.GetFpsGovernor().NoteFrame(len(data), isKeyframe)
 	}
 }
 
@@ -159,7 +166,7 @@ func (m *WebRTCManager) sendAudioStream() {
 	defer ticker.Stop()
 
 	for range ticker.C {
-		if m.GetTrackCount() == 0 {
+		if m.GetClientCount() == 0 {
 			return
 		}
 
@@ -177,9 +184,9 @@ func (m *WebRTCManager) sendAudioStream() {
 			Duration: duration,
 		}
 
-		tracks := m.getTracks()
-		for _, track := range tracks {
-			track.writeAudio(sample)
+		clients := m.getClients()
+		for _, client := range clients {
+			client.track.writeAudio(sample)
 		}
 	}
 }
@@ -223,4 +230,26 @@ func (m *WebRTCManager) receiveAudio(track *webrtc.TrackRemote) {
 	}
 
 	log.Debug("audio microphone track ended")
+}
+
+func (m *WebRTCManager) updateStatus(videoStatus int) {
+	var newStatus int32
+	if videoStatus >= 0 {
+		newStatus = 1
+	} else {
+		newStatus = int32(videoStatus)
+	}
+
+	if atomic.LoadInt32(&m.videoStatus) == newStatus {
+		return
+	}
+
+	data := strconv.Itoa(int(newStatus))
+
+	clients := m.getClients()
+	for _, client := range clients {
+		_ = client.WriteMessage("video-status", data)
+	}
+
+	atomic.StoreInt32(&m.videoStatus, newStatus)
 }

@@ -1,6 +1,7 @@
 package webrtc
 
 import (
+	"NanoKVM-Server/common"
 	"encoding/json"
 	"errors"
 
@@ -8,10 +9,9 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-func NewSignalingHandler(client *Client, track *Track) *SignalingHandler {
+func NewSignalingHandler(client *Client) *SignalingHandler {
 	return &SignalingHandler{
 		client: client,
-		track:  track,
 	}
 }
 
@@ -58,6 +58,7 @@ func (s *SignalingHandler) RegisterCallbacks() {
 	s.client.video.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
 		if state == webrtc.ICEConnectionStateConnected {
 			manager.StartVideoStream()
+			common.GetKvmVision().RequestIDR()
 		}
 
 		log.Debugf("video connection state changed to %s", state.String())
@@ -145,26 +146,7 @@ func (s *SignalingHandler) handleVideoOffer(data string) error {
 
 // set extension ID
 func (s *SignalingHandler) updateHeaderExtensionID() error {
-	receivers := s.client.video.GetReceivers()
-	if len(receivers) == 0 {
-		return errors.New("no RTP receiver found for video")
-	}
-
-	params := receivers[0].GetParameters()
-	if len(params.HeaderExtensions) == 0 {
-		return errors.New("no header extensions found in negotiated parameters")
-	}
-
-	for _, ext := range params.HeaderExtensions {
-		if ext.URI == "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay" {
-			s.track.playoutDelayExtensionID = uint8(ext.ID)
-			log.Debugf("found and set playout delay extension ID to: %d", ext.ID)
-			return nil
-		}
-	}
-
-	log.Warnf("no track extension found in negotiated parameters, use default value 5")
-	return nil
+	return s.client.track.extensions.ApplyNegotiated(s.client.video)
 }
 
 // handle video offer

@@ -1,12 +1,14 @@
 import { MutableRefObject, useEffect, useRef, useState } from 'react';
 import { Spin } from 'antd';
 import clsx from 'clsx';
-import { useAtom, useAtomValue } from 'jotai';
+import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 
 import * as api from '@/api/stream.ts';
+import { VideoStatus } from '@/types';
+import { getVideoRotationStyle, getVideoSizeStyle } from '@/lib/video-transform.ts';
 import { microphoneEnabledAtom } from '@/jotai/audio.ts';
 import { mouseStyleAtom } from '@/jotai/mouse.ts';
-import { videoParametersAtom, videoVolumeAtom } from '@/jotai/screen.ts';
+import { videoParametersAtom, videoStatusAtom, videoVolumeAtom } from '@/jotai/screen.ts';
 
 interface WebRTCMessage {
   event: string;
@@ -68,9 +70,11 @@ const createCandidateHandler = (
 export const H265Webrtc = () => {
   const videoParameters = useAtomValue(videoParametersAtom);
   const mouseStyle = useAtomValue(mouseStyleAtom);
+  const setVideoStatus = useSetAtom(videoStatusAtom);
   const [volume, setVolume] = useAtom(videoVolumeAtom);
   const [micEnabled, setMicEnabled] = useAtom(microphoneEnabledAtom);
 
+  const [isPlaying, setIsPlaying] = useState(true);
   const [isLoading, setIsLoading] = useState(true);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -109,6 +113,26 @@ export const H265Webrtc = () => {
     );
     const handleVideoCandidate = createCandidateHandler(video, videoIceCandidates, 'video');
     const handleAudioCandidate = createCandidateHandler(audio, audioIceCandidates, 'audio');
+
+    const handleVideoStatus = (data: number) => {
+      switch (data) {
+        case 1:
+          setVideoStatus(VideoStatus.Normal);
+          setIsPlaying(true);
+          break;
+        case -1:
+          setVideoStatus(VideoStatus.NoImage);
+          setIsPlaying(false);
+          break;
+        case -4:
+          setVideoStatus(VideoStatus.InconsistentVideoMode);
+          setIsPlaying(false);
+          break;
+        default:
+          console.log('Unhandled video status:', data);
+          break;
+      }
+    };
 
     const sendMsg = (event: string, data: string) => {
       if (ws.readyState !== WebSocket.OPEN) {
@@ -256,6 +280,9 @@ export const H265Webrtc = () => {
           case 'audio-candidate':
             handleAudioCandidate(data);
             break;
+          case 'video-status':
+            handleVideoStatus(Number(data));
+            break;
           case 'heartbeat':
             break;
           default:
@@ -373,24 +400,31 @@ export const H265Webrtc = () => {
         className="flex w-dvw items-center justify-center"
         style={{ height: 'var(--visual-vh, 100dvh)' }}
       >
-        <video
-          id="screen"
-          ref={videoRef}
-          className={clsx(
-            'block max-h-full min-w-[50dvw] max-w-full select-none object-scale-down sm:min-h-[50dvh]',
-            mouseStyle
-          )}
-          style={{ transform: `scale(${videoParameters.scale})` }}
-          muted
-          autoPlay
-          playsInline
-          controls={false}
-          onPlaying={() => setIsLoading(false)}
-          onClick={(e) => {
-            e.stopPropagation();
-            e.preventDefault();
-          }}
-        />
+        {/* Keep transforms off the hardware-decoded video layer to avoid compositor/overlay color & blanking glitches. */}
+        <div
+          className="flex"
+          style={getVideoRotationStyle(videoParameters.scale, videoParameters.rotation)}
+        >
+          <video
+            id="screen"
+            ref={videoRef}
+            className={clsx(
+              'block max-h-full min-w-[50dvw] max-w-full select-none object-contain sm:min-h-[50dvh]',
+              isPlaying ? 'opacity-100' : 'opacity-0',
+              mouseStyle
+            )}
+            style={getVideoSizeStyle(videoParameters.rotation)}
+            muted
+            autoPlay
+            playsInline
+            controls={false}
+            onPlaying={() => setIsLoading(false)}
+            onClick={(e) => {
+              e.stopPropagation();
+              e.preventDefault();
+            }}
+          />
+        </div>
 
         <audio ref={audioRef} muted autoPlay playsInline />
       </div>
