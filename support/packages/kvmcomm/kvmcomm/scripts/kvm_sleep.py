@@ -35,6 +35,8 @@ gstate = {
 }
 gstate_lock = asyncio.Lock()
 _power_off_task: asyncio.Task | None = None
+_venc_socket_wake_until: float = 0.0
+VENC_WAKE_GRACE_SEC = 15.0
 
 
 class SleepMsgType:
@@ -135,7 +137,8 @@ async def set_lt6911_power(on: bool):
 
 # Settling / verification timings for LT6911D and LT86102UXE.
 LT6911_POR_SETTLE_SEC = 0.30
-HPD_LOW_SETTLE_SEC = 0.25
+HPD_LOW_SETTLE_SEC = 0.50
+RETRY_HPD_LOW_SETTLE_SEC = 1.0
 SOFT_WAKE_SETTLE_SEC = 0.35
 SOFT_WAKE_LOCK_TIMEOUT = 4.5
 COLD_WAKE_LOCK_TIMEOUT = 6.0
@@ -246,12 +249,16 @@ async def wait_for_capture_signal(
     return False
 
 
-async def _cold_reset_hdmi(skip_power_off: bool = False) -> None:
+async def _cold_reset_hdmi(
+    skip_power_off: bool = False,
+    low_settle_sec: float | None = None,
+) -> None:
     """Run reboot-equivalent HPD and capture-chip reset (caller holds _hdmi_lock)."""
+    settle = HPD_LOW_SETTLE_SEC if low_settle_sec is None else low_settle_sec
     await set_lt86102_power(False)
     if not skip_power_off:
         await set_lt6911_power(False)
-        await asyncio.sleep(HPD_LOW_SETTLE_SEC)
+        await asyncio.sleep(settle)
     await set_lt6911_power(True)
     await wait_for_lt6911_ready()
     await set_lt86102_power(True)
@@ -427,16 +434,17 @@ class PowerController:
                     return
                 if self._should_abort_wait():
                     return
-                logger.info("No capture lock after cold wake; retrying HPD cycle")
+                logger.info("No capture lock after cold wake; running full HDMI cold reset retry")
                 async with _hdmi_lock():
                     if self._should_abort_wait():
                         return
                     capture = await _read_flag(f"{PROC_DIR}/power")
                     if capture is not True:
                         return
-                    await set_lt86102_power(False)
-                    await asyncio.sleep(HPD_LOW_SETTLE_SEC)
-                    await set_lt86102_power(True)
+                    await _cold_reset_hdmi(
+                        skip_power_off=False,
+                        low_settle_sec=RETRY_HPD_LOW_SETTLE_SEC,
+                    )
             return
 
         async with _hdmi_lock():
@@ -563,7 +571,23 @@ async def update_state(key: str, value: bool):
         _power_off_task = asyncio.create_task(_delayed_power_off(action[1]))
 
 
+async def _sync_activity_once():
+    global _venc_socket_wake_until
+    venc = await is_venc_working()
+    ui = await is_strip_working()
+    if venc:
+        _venc_socket_wake_until = 0.0
+    if venc != gstate["venc_act"]:
+        if not venc and time.monotonic() < _venc_socket_wake_until:
+            logger.debug("Ignoring venc_act=False poll during socket wake grace window")
+        else:
+            await update_state("venc_act", venc)
+    if ui != gstate["ui_ivps_act"]:
+        await update_state("ui_ivps_act", ui)
+
+
 async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    global _venc_socket_wake_until
     data = await reader.read(1024)
     if not data:
         writer.close()
@@ -572,8 +596,10 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
 
     for b in data:
         if b == SleepMsgType.venc_idle:
+            _venc_socket_wake_until = 0.0
             await update_state("venc_act", False)
         elif b == SleepMsgType.venc_active:
+            _venc_socket_wake_until = time.monotonic() + VENC_WAKE_GRACE_SEC
             await update_state("venc_act", True)
         elif b == SleepMsgType.ui_ivps_idle:
             await update_state("ui_ivps_act", False)
@@ -610,12 +636,7 @@ async def monitor_activity_loop():
                     _power_controller.failed_target = None
                 else:
                     await set_power(target)
-            venc = await is_venc_working()
-            ui = await is_strip_working()
-            if venc != gstate["venc_act"]:
-                await update_state("venc_act", venc)
-            if ui != gstate["ui_ivps_act"]:
-                await update_state("ui_ivps_act", ui)
+            await _sync_activity_once()
         except asyncio.CancelledError:
             break
         except Exception as e:
