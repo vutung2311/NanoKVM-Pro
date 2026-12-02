@@ -93,6 +93,8 @@ func (m *WebRTCManager) StartMicStream(track *webrtc.TrackRemote) {
 	go m.receiveAudio(track)
 }
 
+const maxReusableFrameCap = 4 << 20
+
 func (m *WebRTCManager) sendVideoStream() {
 	defer atomic.StoreInt32(&m.videoSending, 0)
 
@@ -107,6 +109,7 @@ func (m *WebRTCManager) sendVideoStream() {
 	pacer := stream.NewReadPacer()
 
 	startTime := time.Now()
+	var frameBuf []byte
 
 	for {
 		if m.GetClientCount() == 0 {
@@ -122,7 +125,7 @@ func (m *WebRTCManager) sendVideoStream() {
 
 		params := screen.Check()
 		readStart := time.Now()
-		data, result := vision.ReadH265(params.Width, params.Height, params.BitRate)
+		data, result := vision.ReadH265Into(params.Width, params.Height, params.BitRate, &frameBuf)
 		m.updateStatus(result)
 
 		if result < 0 || len(data) == 0 {
@@ -131,8 +134,9 @@ func (m *WebRTCManager) sendVideoStream() {
 		}
 
 		pacer.Got()
-		timestamp := time.Since(startTime)
-		startTime = time.Now()
+		now := time.Now()
+		timestamp := now.Sub(startTime)
+		startTime = now
 
 		sample := media.Sample{
 			Data:     data,
@@ -147,6 +151,10 @@ func (m *WebRTCManager) sendVideoStream() {
 
 		stream.GetFrameRateCounter().Update()
 		stream.GetFpsGovernor().NoteFrame(len(data), isKeyframe)
+
+		if cap(frameBuf) > maxReusableFrameCap {
+			frameBuf = nil
+		}
 	}
 }
 
@@ -164,6 +172,7 @@ func (m *WebRTCManager) sendAudioStream() {
 	duration := time.Millisecond * 20
 	ticker := time.NewTicker(duration)
 	defer ticker.Stop()
+	var audioBuf []byte
 
 	for range ticker.C {
 		if m.GetClientCount() == 0 {
@@ -174,7 +183,7 @@ func (m *WebRTCManager) sendAudioStream() {
 			continue
 		}
 
-		data, result := vision.ReadAudio()
+		data, result := vision.ReadAudioInto(&audioBuf)
 		if result < 0 || len(data) == 0 {
 			continue
 		}
