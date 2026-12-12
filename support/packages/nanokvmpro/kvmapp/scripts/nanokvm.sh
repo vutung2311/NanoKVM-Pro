@@ -106,22 +106,47 @@ makesure_https_crt
 
 "${SCRIPTS_ROOT}/usbdev.sh" start >>"$LOG_FILE" 2>&1
 
+# Check watched child without forking on steady-state iterations; verify /proc
+# comm and non-zombie state so PID reuse or an unreaped child cannot fool it.
+proc_alive() {
+    local exe_name="$1" pid="${CHILD_PIDS[$1]:-}" comm="" stat="" state=""
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null &&
+        IFS= read -r comm <"/proc/$pid/comm" 2>/dev/null &&
+        [ "$comm" = "${exe_name:0:15}" ]; then
+        if IFS= read -r stat <"/proc/$pid/stat" 2>/dev/null; then
+            state="${stat##*) }"
+            state="${state%% *}"
+            if [ "$state" != "Z" ] && [ "$state" != "X" ]; then
+                return 0
+            fi
+        fi
+        wait "$pid" 2>/dev/null || true
+    fi
+    unset 'CHILD_PIDS[$exe_name]'
+    if pid=$(pgrep -xo "$exe_name" 2>/dev/null) && [ -n "$pid" ]; then
+        CHILD_PIDS["$exe_name"]=$pid
+        return 0
+    fi
+    return 1
+}
+
 trap graceful_stop SIGTERM SIGINT
 
 loop_count=0
 while true; do
-    # Every ~60 s (the loop sleeps 2 s).
-    if [ $((loop_count++ % 30)) -eq 0 ]; then
+    # Every ~60 s (the loop sleeps 5 s).
+    if [ $((loop_count++ % 12)) -eq 0 ]; then
         trim_logs
     fi
     for target in "${TARGETS[@]}"; do
-        exe_name=$(basename $(echo $target | awk '{print $1}'))
-        if ! pgrep -x "$exe_name" >/dev/null; then
+        exe_name=${target%% *}
+        exe_name=${exe_name##*/}
+        if ! proc_alive "$exe_name"; then
             echo "$(date) - Restart: $target" >>"$LOG_FILE"
             if [ -f "$VENC_VUI_SHIM" ]; then
-                (cd "${APP_ROOT}/server" && LD_PRELOAD="$VENC_VUI_SHIM" $target >>"$LOG_DIR/${exe_name}.log" 2>&1) &
+                (cd "${APP_ROOT}/server" && export LD_PRELOAD="$VENC_VUI_SHIM" && exec $target >>"$LOG_DIR/${exe_name}.log" 2>&1) &
             else
-                (cd "${APP_ROOT}/server" && $target >>"$LOG_DIR/${exe_name}.log" 2>&1) &
+                (cd "${APP_ROOT}/server" && exec $target >>"$LOG_DIR/${exe_name}.log" 2>&1) &
             fi
             pid=$!
             CHILD_PIDS["$exe_name"]=$pid
@@ -142,6 +167,6 @@ while true; do
             WAS_RESTARTED["$exe_name"]="no"
         fi
     done
-    sleep 2 &
+    sleep 5 &
     wait $!
 done

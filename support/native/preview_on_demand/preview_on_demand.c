@@ -28,7 +28,6 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <pthread.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,8 +65,9 @@ static links_fn real_links_by_src;
 static get_frame_fn real_get_frame;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static atomic_llong last_request_ms; /* last frame request on IVPS 0/0, 0 = none since unlink */
-static long long last_check_ms;      /* last relink check, under lock */
+static pthread_cond_t cond;
+static long long last_request_ms; /* guarded by lock: last request on IVPS 0/0, 0 = idle */
+static long long last_check_ms;   /* guarded by lock: last relink check */
 
 static long long now_ms(void)
 {
@@ -123,8 +123,11 @@ AX_S32 AX_IVPS_GetChnFrame(IVPS_GRP grp, IVPS_CHN chn, void *frame, AX_S32 timeo
 {
     if (role == ROLE_UI && grp == PREVIEW_DST.s32GrpId && chn == PREVIEW_DST.s32ChnId) {
         long long now = now_ms();
-        atomic_store(&last_request_ms, now);
         pthread_mutex_lock(&lock);
+        int was_idle = (last_request_ms == 0);
+        last_request_ms = now;
+        if (was_idle)
+            pthread_cond_signal(&cond);
         if (now - last_check_ms >= RELINK_CHECK_MS) {
             last_check_ms = now;
             if (!preview_linked()) {
@@ -140,21 +143,28 @@ AX_S32 AX_IVPS_GetChnFrame(IVPS_GRP grp, IVPS_CHN chn, void *frame, AX_S32 timeo
 static void *idle_unlinker(void *arg)
 {
     (void)arg;
+    pthread_mutex_lock(&lock);
     for (;;) {
-        usleep(250 * 1000);
-        long long last = atomic_load(&last_request_ms);
-        if (!last || now_ms() - last < UNLINK_IDLE_MS)
+        while (last_request_ms == 0)
+            pthread_cond_wait(&cond, &lock);
+
+        long long now = now_ms();
+        long long deadline = last_request_ms + UNLINK_IDLE_MS;
+        if (now < deadline) {
+            struct timespec ts;
+            ts.tv_sec = (time_t)(deadline / 1000);
+            ts.tv_nsec = (long)((deadline % 1000) * 1000000L);
+            pthread_cond_timedwait(&cond, &lock, &ts);
             continue;
-        pthread_mutex_lock(&lock);
-        if (atomic_load(&last_request_ms) == last) {
-            if (preview_linked()) {
-                AX_S32 ret = real_unlink(&PREVIEW_SRC, &PREVIEW_DST);
-                syslog(LOG_INFO, "preview idle: unlink VIN->IVPS: 0x%X", (unsigned)ret);
-            }
-            atomic_store(&last_request_ms, 0);
         }
-        pthread_mutex_unlock(&lock);
+
+        if (preview_linked()) {
+            AX_S32 ret = real_unlink(&PREVIEW_SRC, &PREVIEW_DST);
+            syslog(LOG_INFO, "preview idle: unlink VIN->IVPS: 0x%X", (unsigned)ret);
+        }
+        last_request_ms = 0;
     }
+    pthread_mutex_unlock(&lock);
     return NULL;
 }
 
@@ -180,10 +190,23 @@ __attribute__((constructor)) static void init(void)
     if (!strcmp(r, "vin")) {
         role = ROLE_VIN;
     } else if (!strcmp(r, "ui") && real_get_frame) {
-        pthread_t t;
-        role = ROLE_UI;
-        if (pthread_create(&t, NULL, idle_unlinker, NULL) == 0)
-            pthread_detach(t);
+        pthread_condattr_t attr;
+        int cond_ready = 0;
+        if (pthread_condattr_init(&attr) == 0) {
+            if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+                pthread_cond_init(&cond, &attr) == 0) {
+                cond_ready = 1;
+            }
+            pthread_condattr_destroy(&attr);
+        }
+        if (cond_ready) {
+            pthread_t t;
+            role = ROLE_UI;
+            if (pthread_create(&t, NULL, idle_unlinker, NULL) == 0)
+                pthread_detach(t);
+            else
+                role = ROLE_NONE;
+        }
     }
     if (role != ROLE_NONE)
         syslog(LOG_INFO, "active as %s", r);

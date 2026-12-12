@@ -15,6 +15,8 @@ TimeoutStopSec=10
 TimeoutStartSec=30
 User=root
 Group=root
+Environment=GOGC=200
+Environment=GOMEMLIMIT=160MiB
 Restart=on-failure
 RestartSec=1
 StandardOutput=journal
