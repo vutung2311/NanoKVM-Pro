@@ -228,11 +228,19 @@ ensure_config() {
     fi
 }
 
-# Fail fast if .config disagrees with the defconfig on options a stale config
-# has silently reverted before (tickless idle, the schedutil governor).
+# Fail fast if .config disagrees with the defconfig on critical platform,
+# performance, or vendor-module ABI options.
 check_config_matches_defconfig() {
     local opt want have bad=0
-    for opt in CONFIG_NO_HZ_IDLE CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL; do
+    for opt in \
+        CONFIG_NO_HZ_IDLE \
+        CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL \
+        CONFIG_ARM64_CRYPTO \
+        CONFIG_CRYPTO_CRC32_ARM64_CE \
+        CONFIG_BPF_JIT_ALWAYS_ON \
+        CONFIG_TCP_CONG_BBR \
+        CONFIG_NET_SCH_FQ_CODEL \
+        CONFIG_REFCOUNT_FULL; do
         want=$(grep -E "^(${opt}=|# ${opt} is not set)" "${DEFCONFIG_PATH}" | head -1)
         have=$(grep -E "^(${opt}=|# ${opt} is not set)" "${LINUX_SRC}/.config" | head -1)
         [[ -z "${want}" ]] && continue
