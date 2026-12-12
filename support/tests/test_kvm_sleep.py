@@ -41,7 +41,9 @@ class FakeHw:
         weakref.finalize(self, self._tmp.cleanup)
         mod.PROC_DIR = self._tmp.name
         mod.HDMI_LOCK_PATH = os.path.join(self._tmp.name, "hdmi_power.lock")
+        mod.LT6911_POR_SETTLE_SEC = 0.005
         mod.HPD_LOW_SETTLE_SEC = 0.005
+        mod.RETRY_HPD_LOW_SETTLE_SEC = 0.005
         mod.SOFT_WAKE_SETTLE_SEC = 0.005
         mod.SOFT_WAKE_LOCK_TIMEOUT = 0.03
         mod.COLD_WAKE_LOCK_TIMEOUT = 0.03
@@ -241,9 +243,67 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
                 ("power", True),
                 ("hdmi_power", True),
                 ("hdmi_power", False),
+                ("power", False),
+                ("power", True),
                 ("hdmi_power", True),
             ],
         )
+
+    async def test_monitor_respects_socket_venc_wake_grace(self):
+        class FakeReader:
+            def __init__(self, payload: bytes):
+                self.payload = payload
+
+            async def read(self, _n: int) -> bytes:
+                return self.payload
+
+        class FakeWriter:
+            def close(self):
+                pass
+
+            async def wait_closed(self):
+                pass
+
+        hw = FakeHw(self.mod, power=False, hdmi_power=False)
+        self.mod._power_controller = self.pc
+
+        async def no_work():
+            return False
+
+        self.mod.is_venc_working = no_work
+        self.mod.is_strip_working = no_work
+        self.mod.args.idle_timeout = 30.0
+        await self.pc.start()
+
+        try:
+            await self.mod.handle_client(FakeReader(b"\x01"), FakeWriter())
+            self.assertTrue(self.mod.gstate["venc_act"])
+            self.assertTrue(hw.flags["power"])
+            self.assertTrue(hw.flags["hdmi_power"])
+
+            # During the wake grace window, VENC not yet opened must not clobber venc_act.
+            await self.mod._sync_activity_once()
+            self.assertTrue(self.mod.gstate["venc_act"])
+            self.assertIsNone(self.mod._power_off_task)
+
+            # Once grace expires, polling lowers venc_act and arms idle timeout.
+            self.mod._venc_socket_wake_until = 0.0
+            await self.mod._sync_activity_once()
+            self.assertFalse(self.mod.gstate["venc_act"])
+            self.assertIsNotNone(self.mod._power_off_task)
+
+            # Explicit venc_idle clears grace immediately.
+            await self.mod.handle_client(FakeReader(b"\x01"), FakeWriter())
+            self.assertTrue(self.mod.gstate["venc_act"])
+            await self.mod.handle_client(FakeReader(b"\x00"), FakeWriter())
+            self.assertFalse(self.mod.gstate["venc_act"])
+        finally:
+            if self.mod._power_off_task and not self.mod._power_off_task.done():
+                self.mod._power_off_task.cancel()
+                try:
+                    await self.mod._power_off_task
+                except asyncio.CancelledError:
+                    pass
 
     async def test_cold_wake_aborts_wait_when_sleep_queued(self):
         hw = FakeHw(self.mod, power=False, hdmi_power=False)
