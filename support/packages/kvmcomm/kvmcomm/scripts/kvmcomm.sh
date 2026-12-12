@@ -120,11 +120,20 @@ start_kvm_vin() {
 
 . "${SCRIPTS_ROOT}/ko_override.sh" 2>/dev/null || ko_override_ok() { [ -f "$1" ]; }
 
-# Path to load for a module shipped at $1: its /kvmcomm/ko_<kver>/ override
-# unless that one is older (see ko_override.sh).
+# Path to load for a module shipped at $1: Slot B override first when booted on
+# Slot B, else /kvmcomm/ko_<kver>/ override unless older (see ko_override.sh).
 pick_ko() {
-    local shipped="$1" override
-    override="/kvmcomm/ko_$(uname -r)/$(basename "$shipped")"
+    local shipped="$1" kver override selected
+    kver=$(uname -r)
+    override="/kvmcomm/ko_${kver}/${shipped##*/}"
+    if declare -F ko_select_module >/dev/null 2>&1; then
+        selected=$(ko_select_module "$shipped" "$kver" "${BOOT_SLOT:-}")
+        if [ "$selected" = "$shipped" ] && [ -f "$override" ] && [ "$override" != "$shipped" ]; then
+            echo "$(date) - Ignoring $override: older than $shipped" >>"$LOG_FILE"
+        fi
+        echo "$selected"
+        return
+    fi
     if ko_override_ok "$override" "$shipped"; then
         echo "$override"
         return
@@ -311,27 +320,35 @@ uboot_env() {
 #   BIT2 SLOTA, BIT3 SLOTB, BIT4 SLOTA_BOOTABLE, BIT5 SLOTB_BOOTABLE, BIT7 BOOT_KERNEL_FAIL
 # ON-DEVICE CHECK: `soc_reg 0x2390024` showed 0x4 after booting slot A
 # (verified 2026-11-14). PENDING: confirm 0x8 (not 0x4) after booting slot B.
-mark_booted_slot_good() {
-    local raw reg slot token env_slot
+# Read the active boot slot ('A', 'B', or empty) from TOP_CHIPMODE_GLB_BACKUP0
+# without altering bootable flags or U-Boot env.
+read_boot_slot() {
+    local raw reg
     raw=$(soc_reg 0x2390024 2>/dev/null) || raw=""
     raw=$(printf '%s\n' "$raw" | grep -oiE '0x[0-9a-f]+' | tail -n1 || true)
-    if [ -z "$raw" ]; then
-        echo "$(date) - Boot slot: cannot read 0x2390024; not arming" >>"$LOG_FILE"
-        return 0
-    fi
+    [ -n "$raw" ] || return 0
     reg=$((raw))
     case $((reg & 0xC)) in
-        4) slot=A; token=0x10 ;;
-        8) slot=B; token=0x20 ;;
+        4) echo A ;;
+        8) echo B ;;
+    esac
+}
+
+mark_booted_slot_good() {
+    local slot token env_slot
+    slot=$(read_boot_slot)
+    case "$slot" in
+        A) token=0x10 ;;
+        B) token=0x20 ;;
         *)
-            echo "$(date) - Boot slot: 0x2390024=${raw} selects neither or both slots; not arming" >>"$LOG_FILE"
+            echo "$(date) - Boot slot: cannot determine active slot from 0x2390024; not arming" >>"$LOG_FILE"
             return 0
             ;;
     esac
 
     soc_reg 0x239002C 0x80 2>/dev/null || true # clear BOOT_KERNEL_FAIL
     soc_reg 0x2390028 "$token" 2>/dev/null || true # re-arm only the booted slot
-    echo "$(date) - Boot slot ${slot} marked bootable (0x2390024 was ${raw})" >>"$LOG_FILE"
+    echo "$(date) - Boot slot ${slot} marked bootable" >>"$LOG_FILE"
 
     env_slot=$(uboot_env fw_printenv bootsystem 2>/dev/null | sed -n 's/^bootsystem=//p' | tail -n1 || true)
     if [ "$env_slot" != "$slot" ]; then
@@ -339,7 +356,8 @@ mark_booted_slot_good() {
         uboot_env fw_setenv bootsystem "$slot" 2>/dev/null || true
     fi
 }
-mark_booted_slot_good
+BOOT_SLOT=$(read_boot_slot)
+echo "$(date) - Booted hardware slot: ${BOOT_SLOT:-unknown}" >>"$LOG_FILE"
 
 # One-time repairs of device state (see device_repairs.sh). kvmcomm's postinst
 # runs the same script, but a firmware-package update never runs postinst, so
@@ -518,19 +536,46 @@ echo 1 >/sys/class/backlight/backlight/bl_power
 load_ko /kvmcomm/ko/fb_jd9853.ko
 echo 0 >/sys/class/backlight/backlight/bl_power
 
+# Arm the booted slot only after all kernel modules and services have come up
+# without panicking, preserving BL1 automatic fallback on crash loops.
+mark_booted_slot_good
+
+# Check watched child without forking on steady-state iterations; verify /proc
+# comm and non-zombie state so PID reuse or an unreaped child cannot fool it.
+proc_alive() {
+    local exe_name="$1" pid="${CHILD_PIDS[$1]:-}" comm="" stat="" state=""
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null &&
+        IFS= read -r comm <"/proc/$pid/comm" 2>/dev/null &&
+        [ "$comm" = "${exe_name:0:15}" ]; then
+        if IFS= read -r stat <"/proc/$pid/stat" 2>/dev/null; then
+            state="${stat##*) }"
+            state="${state%% *}"
+            if [ "$state" != "Z" ] && [ "$state" != "X" ]; then
+                return 0
+            fi
+        fi
+        wait "$pid" 2>/dev/null || true
+    fi
+    unset 'CHILD_PIDS[$exe_name]'
+    if pid=$(pgrep -xo "$exe_name" 2>/dev/null) && [ -n "$pid" ]; then
+        CHILD_PIDS["$exe_name"]=$pid
+        return 0
+    fi
+    return 1
+}
+
 trap graceful_stop SIGTERM SIGINT
 
 loop_count=0
 while true; do
-    # Every ~60 s (the loop sleeps 2 s).
-    if [ $((loop_count++ % 30)) -eq 0 ]; then
+    # Every ~60 s (the loop sleeps 5 s).
+    if [ $((loop_count++ % 12)) -eq 0 ]; then
         trim_logs
     fi
     for target in "${TARGETS[@]}"; do
-        exe_name=$(basename $(echo $target | awk '{print $1}'))
-        # By process name: -f matched any command line containing it, so a
-        # shell viewing kvm_ui.log or a kvm_vin path hid a dead process.
-        if ! pgrep -x "$exe_name" >/dev/null; then
+        exe_name=${target%% *}
+        exe_name=${exe_name##*/}
+        if ! proc_alive "$exe_name"; then
             echo "$(date) - Restart: $target" >>"$LOG_FILE"
             # $target >>"$LOG_DIR/${exe_name}.log" 2>&1 &
             # CHILD_PIDS["$exe_name"]=$!
@@ -570,6 +615,6 @@ while true; do
             WAS_RESTARTED["$exe_name"]="no"
         fi
     done
-    sleep 2 &
+    sleep 5 &
     wait $!
 done

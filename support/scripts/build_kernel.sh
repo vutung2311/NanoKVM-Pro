@@ -661,14 +661,21 @@ flash_slot_b() {
     ssh "root@${target_host}" "rm -f /tmp/$(basename "${SIGNED_BOOT}") /tmp/$(basename "${SIGNED_DTB}")"
 
     local kver=$(get_kernel_release)
-    echo -e "${CYAN}==> Syncing ${kver} kernel modules to /kvmcomm/ko_${kver}/ and /lib/modules/${kver}/ on ${target_host}...${RESET}"
+    local ko_dest="/kvmcomm/ko_${kver}"
+    if ssh "root@${target_host}" "grep -q 'ko_select_module' /kvmcomm/scripts/ko_override.sh 2>/dev/null"; then
+        ko_dest="/kvmcomm/ko_${kver}_slotB"
+        echo -e "${CYAN}==> Syncing ${kver} kernel modules to ${ko_dest}/ (Slot B isolated) and /lib/modules/${kver}/ on ${target_host}...${RESET}"
+    else
+        echo -e "${YELLOW}[!] Device /kvmcomm/scripts/ko_override.sh lacks ko_select_module; falling back to shared ${ko_dest}/.${RESET}"
+        echo -e "${CYAN}==> Syncing ${kver} kernel modules to ${ko_dest}/ and /lib/modules/${kver}/ on ${target_host}...${RESET}"
+    fi
     local tmp_stage
     tmp_stage=$(mktemp -d -t nanokvm_mod_stage_XXXXXX)
     stage_modules "${tmp_stage}"
 
-    ssh "root@${target_host}" "mkdir -p /kvmcomm/ko_${kver} /lib/modules/${kver}/kernel/drivers/net/wireless/aic8800"
+    ssh "root@${target_host}" "mkdir -p ${ko_dest} /lib/modules/${kver}/kernel/drivers/net/wireless/aic8800"
     if compgen -G "${tmp_stage}/kvmcomm/ko_${kver}/*.ko" >/dev/null; then
-        scp -q -p "${tmp_stage}/kvmcomm/ko_${kver}"/*.ko "root@${target_host}:/kvmcomm/ko_${kver}/"
+        scp -q -p "${tmp_stage}/kvmcomm/ko_${kver}"/*.ko "root@${target_host}:${ko_dest}/"
     fi
     if compgen -G "${tmp_stage}/lib/modules/${kver}/kernel/drivers/net/wireless/aic8800/*.ko" >/dev/null; then
         scp -q -p "${tmp_stage}/lib/modules/${kver}/kernel/drivers/net/wireless/aic8800"/*.ko "root@${target_host}:/lib/modules/${kver}/kernel/drivers/net/wireless/aic8800/"
