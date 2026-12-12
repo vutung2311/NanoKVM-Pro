@@ -176,7 +176,7 @@ ensure_dts_reserve_mem() {
 #define OPTEE_RESERVED_SIZE_HI  0x00
 #define OPTEE_RESERVED_SIZE_LO  0x2000000
 
-#define BOOTARGS "mem=256M console=ttyS0,115200n8 earlycon=uart8250,mmio32,0x4880000 board_id=0x0,boot_reason=0x00,initcall_debug=0 loglevel=8 usbcore.autosuspend=-1 root=/dev/mmcblk0p17 rootfstype=ext4 rw rootwait blkdevparts=mmcblk0:768K(spl),512K(ddrinit),256K(atf),256K(atf_b),1536K(uboot),1536K(uboot_b),1M(env),6M(logo),6M(logo_b),1M(optee),1M(optee_b),1M(dtb),1M(dtb_b),64M(kernel),64M(kernel_b),128M(boot),-(rootfs)"
+#define BOOTARGS "mem=256M console=ttyS0,115200n8 earlycon=uart8250,mmio32,0x4880000 board_id=0x0,boot_reason=0x00,initcall_debug=0 loglevel=4 usbcore.autosuspend=-1 root=/dev/mmcblk0p17 rootfstype=ext4 rw rootwait blkdevparts=mmcblk0:768K(spl),512K(ddrinit),256K(atf),256K(atf_b),1536K(uboot),1536K(uboot_b),1M(env),6M(logo),6M(logo_b),1M(optee),1M(optee_b),1M(dtb),1M(dtb_b),64M(kernel),64M(kernel_b),128M(boot),-(rootfs)"
 
 #endif /* __DTS_AX620E_RESERVE_MEM_DEFINE_H */
 EOF
@@ -240,6 +240,13 @@ check_config_matches_defconfig() {
         CONFIG_BPF_JIT_ALWAYS_ON \
         CONFIG_TCP_CONG_BBR \
         CONFIG_NET_SCH_FQ_CODEL \
+        CONFIG_TRANSPARENT_HUGEPAGE_MADVISE \
+        CONFIG_WQ_POWER_EFFICIENT_DEFAULT \
+        CONFIG_CPU_THERMAL \
+        CONFIG_ZRAM \
+        CONFIG_BLK_WBT \
+        CONFIG_BRIDGE_NETFILTER \
+        CONFIG_IP_VS \
         CONFIG_REFCOUNT_FULL; do
         want=$(grep -E "^(${opt}=|# ${opt} is not set)" "${DEFCONFIG_PATH}" | head -1)
         have=$(grep -E "^(${opt}=|# ${opt} is not set)" "${LINUX_SRC}/.config" | head -1)
