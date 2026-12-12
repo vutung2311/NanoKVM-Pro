@@ -23,6 +23,7 @@ func setupTestPaths(t *testing.T) (string, func()) {
 	oldLT6911HdmiPower := LT6911HdmiPower
 	oldLT6911LoopoutPower := LT6911LoopoutPower
 	oldHdmiPassthroughConfigFile := HdmiPassthroughConfigFile
+	oldHdmiPowerLockFile := HdmiPowerLockFile
 
 	procDir := filepath.Join(tempDir, "proc")
 	etcDir := filepath.Join(tempDir, "etc")
@@ -33,12 +34,14 @@ func setupTestPaths(t *testing.T) (string, func()) {
 	LT6911HdmiPower = filepath.Join(procDir, "hdmi_power")
 	LT6911LoopoutPower = filepath.Join(procDir, "loopout_power")
 	HdmiPassthroughConfigFile = filepath.Join(etcDir, "hdmi_passthrough")
+	HdmiPowerLockFile = filepath.Join(tempDir, "hdmi_power.lock")
 
 	cleanup := func() {
 		LT6911Power = oldLT6911Power
 		LT6911HdmiPower = oldLT6911HdmiPower
 		LT6911LoopoutPower = oldLT6911LoopoutPower
 		HdmiPassthroughConfigFile = oldHdmiPassthroughConfigFile
+		HdmiPowerLockFile = oldHdmiPowerLockFile
 	}
 
 	return tempDir, cleanup
@@ -244,5 +247,44 @@ func TestSetHdmiPassthroughPersistFailure(t *testing.T) {
 	loopout, _ := os.ReadFile(LT6911LoopoutPower)
 	if strings.TrimSpace(string(loopout)) != "0" {
 		t.Errorf("expected loopout '0' (applied), got %q", string(loopout))
+	}
+}
+
+func TestDisableEnableHdmiPassthroughSleepAware(t *testing.T) {
+	_, cleanup := setupTestPaths(t)
+	defer cleanup()
+
+	// 1. Capture is asleep (power=off): disable must keep hdmi_power='0'.
+	_ = os.WriteFile(LT6911Power, []byte("off\n"), 0644)
+	_ = os.WriteFile(LT6911LoopoutPower, []byte("on\n"), 0644)
+	_ = os.WriteFile(LT6911HdmiPower, []byte("on\n"), 0644)
+	if err := disableHdmiPassthrough(); err != nil {
+		t.Fatalf("disableHdmiPassthrough while asleep failed: %v", err)
+	}
+	if got, _ := os.ReadFile(LT6911LoopoutPower); strings.TrimSpace(string(got)) != "0" {
+		t.Errorf("expected loopout_power '0', got %q", string(got))
+	}
+	if got, _ := os.ReadFile(LT6911HdmiPower); strings.TrimSpace(string(got)) != "0" {
+		t.Errorf("expected hdmi_power '0' while capture asleep, got %q", string(got))
+	}
+
+	// 2. Capture is awake (power=on): disable must cycle and restore hdmi_power='1'.
+	_ = os.WriteFile(LT6911Power, []byte("on\n"), 0644)
+	if err := disableHdmiPassthrough(); err != nil {
+		t.Fatalf("disableHdmiPassthrough while awake failed: %v", err)
+	}
+	if got, _ := os.ReadFile(LT6911HdmiPower); strings.TrimSpace(string(got)) != "1" {
+		t.Errorf("expected hdmi_power '1' while capture awake, got %q", string(got))
+	}
+
+	// 3. enableHdmiPassthrough writes loopout_power='1' and hdmi_power='1'.
+	if err := enableHdmiPassthrough(); err != nil {
+		t.Fatalf("enableHdmiPassthrough failed: %v", err)
+	}
+	if got, _ := os.ReadFile(LT6911LoopoutPower); strings.TrimSpace(string(got)) != "1" {
+		t.Errorf("expected loopout_power '1', got %q", string(got))
+	}
+	if got, _ := os.ReadFile(LT6911HdmiPower); strings.TrimSpace(string(got)) != "1" {
+		t.Errorf("expected hdmi_power '1', got %q", string(got))
 	}
 }

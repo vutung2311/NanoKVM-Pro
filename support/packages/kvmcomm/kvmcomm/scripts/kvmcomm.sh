@@ -393,68 +393,81 @@ load_ko /kvmcomm/ko/gpio_keys.ko
 load_ko /kvmcomm/ko/f_udisp_drv.ko
 unload_ko /kvmcomm/ko/lt6911_manage.ko
 
-INS_MOD_PARAMS=""
-read_numeric_param() {
-    local file="$1"
-    local varname="$2"
-    if [ -e "$file" ]; then
-        local val
-        val=$(tr -d ' \t\r\n' <"$file")
-        if [ -n "$val" ] && echo "$val" | grep -qE '^[0-9]+$'; then
-            eval "$varname=$val"
+readonly HDMI_PASSTHROUGH_CONF="/etc/kvm/hdmi_passthrough"
+readonly HDMI_LOCK_FILE="/run/kvm/hdmi_power.lock"
+
+restore_and_load_lt6911() {
+    local ins_params=""
+    local force_width="" force_height="" force_fps=""
+    read_numeric_param "/boot/force_width" force_width
+    read_numeric_param "/boot/force_height" force_height
+    read_numeric_param "/boot/force_fps" force_fps
+
+    [ -n "$force_width" ] && [ -n "$force_height" ] && ins_params="force_width=$force_width force_height=$force_height"
+    [ -n "$force_fps" ] && [ -n "$ins_params" ] && ins_params="$ins_params force_fps=$force_fps"
+    [ -z "$ins_params" ] && [ -n "$force_fps" ] && ins_params="force_fps=$force_fps"
+
+    local lt6911_ko
+    lt6911_ko=$(pick_ko /kvmcomm/ko/lt6911_manage.ko)
+
+    # Start the driver with loop-out already off when passthrough is disabled, so the
+    # splitter's second output is never briefly on. Only a driver that knows the
+    # parameter gets it: insmod refuses unknown parameters.
+    if [ -f "$HDMI_PASSTHROUGH_CONF" ]; then
+        case "$(tr -d ' \t\r\n' <"$HDMI_PASSTHROUGH_CONF")" in
+        0 | off)
+            if modinfo -p "$lt6911_ko" 2>/dev/null | grep -q '^loopout:'; then
+                ins_params="${ins_params:+$ins_params }loopout=0"
+            fi
+            ;;
+        esac
+    fi
+
+    if [ -n "$ins_params" ]; then
+        echo "$(date) - Loading $lt6911_ko with params: $ins_params" >>"$LOG_FILE"
+        insmod "$lt6911_ko" $ins_params || (sleep 1 && insmod "$lt6911_ko" $ins_params) || true
+    else
+        echo "$(date) - Loading $lt6911_ko with default parameters" >>"$LOG_FILE"
+        insmod "$lt6911_ko" || (sleep 1 && insmod "$lt6911_ko") || true
+    fi
+
+    # Restore HDMI passthrough state only if hardware does not already match config.
+    if [ -f "$HDMI_PASSTHROUGH_CONF" ]; then
+        local pt_val cur_loop desired_loop=""
+        pt_val=$(tr -d ' \t\r\n' <"$HDMI_PASSTHROUGH_CONF")
+        cur_loop=$(tr -d ' \t\r\n' </proc/lt6911_info/loopout_power 2>/dev/null || true)
+        if [ "$pt_val" = "0" ] || [ "$pt_val" = "off" ]; then
+            desired_loop="off"
+        elif [ "$pt_val" = "1" ] || [ "$pt_val" = "on" ]; then
+            desired_loop="on"
+        fi
+
+        if [ -n "$desired_loop" ] && [ "$cur_loop" = "$desired_loop" ]; then
+            echo "$(date) - HDMI passthrough already $desired_loop, skipping redundant HPD cycle" >>"$LOG_FILE"
+        elif [ "$desired_loop" = "off" ]; then
+            echo "$(date) - Restoring HDMI passthrough: disabled" >>"$LOG_FILE"
+            echo 0 > /proc/lt6911_info/loopout_power 2>/dev/null || true
+            echo 0 > /proc/lt6911_info/hdmi_power 2>/dev/null || true
+            usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || true
+            echo 1 > /proc/lt6911_info/hdmi_power 2>/dev/null || true
+        elif [ "$desired_loop" = "on" ]; then
+            echo "$(date) - Restoring HDMI passthrough: enabled" >>"$LOG_FILE"
+            echo 0 > /proc/lt6911_info/hdmi_power 2>/dev/null || true
+            usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || true
+            echo 1 > /proc/lt6911_info/loopout_power 2>/dev/null || true
+            echo 1 > /proc/lt6911_info/hdmi_power 2>/dev/null || true
         fi
     fi
 }
 
-read_numeric_param "/boot/force_width" force_width
-read_numeric_param "/boot/force_height" force_height
-read_numeric_param "/boot/force_fps" force_fps
-
-[ -n "$force_width" ] && [ -n "$force_height" ] && INS_MOD_PARAMS="force_width=$force_width force_height=$force_height"
-[ -n "$force_fps" ] && [ -n "$INS_MOD_PARAMS" ] && INS_MOD_PARAMS="$INS_MOD_PARAMS force_fps=$force_fps"
-
-[ -z "$INS_MOD_PARAMS" ] && [ -n "$force_fps" ] && INS_MOD_PARAMS="force_fps=$force_fps"
-
-LT6911_KO=$(pick_ko /kvmcomm/ko/lt6911_manage.ko)
-
-# Start the driver with loop-out already off when passthrough is disabled, so the
-# splitter's second output is never briefly on. Only a driver that knows the
-# parameter gets it: insmod refuses unknown parameters.
-if [ -f /etc/kvm/hdmi_passthrough ]; then
-    case "$(tr -d ' \t\r\n' </etc/kvm/hdmi_passthrough)" in
-    0 | off)
-        if modinfo -p "$LT6911_KO" 2>/dev/null | grep -q '^loopout:'; then
-            INS_MOD_PARAMS="${INS_MOD_PARAMS:+$INS_MOD_PARAMS }loopout=0"
-        fi
-        ;;
-    esac
-fi
-
-if [ -n "$INS_MOD_PARAMS" ]; then
-    echo "$(date) - Loading $LT6911_KO with params: $INS_MOD_PARAMS" >>"$LOG_FILE"
-    insmod "$LT6911_KO" $INS_MOD_PARAMS || (sleep 1 && insmod "$LT6911_KO" $INS_MOD_PARAMS) || true
+mkdir -p /run/kvm
+if command -v flock >/dev/null 2>&1; then
+    (
+        flock -x 9
+        restore_and_load_lt6911
+    ) 9>"$HDMI_LOCK_FILE"
 else
-    echo "$(date) - Loading $LT6911_KO with default parameters" >>"$LOG_FILE"
-    insmod "$LT6911_KO" || (sleep 1 && insmod "$LT6911_KO") || true
-fi
-
-# Restore HDMI passthrough state if configured
-readonly HDMI_PASSTHROUGH_CONF="/etc/kvm/hdmi_passthrough"
-if [ -f "$HDMI_PASSTHROUGH_CONF" ]; then
-    pt_val=$(tr -d ' \t\r\n' <"$HDMI_PASSTHROUGH_CONF")
-    if [ "$pt_val" = "0" ] || [ "$pt_val" = "off" ]; then
-        echo "$(date) - Restoring HDMI passthrough: disabled" >>"$LOG_FILE"
-        echo 0 > /proc/lt6911_info/loopout_power 2>/dev/null || true
-        echo 0 > /proc/lt6911_info/hdmi_power 2>/dev/null || true
-        usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || true
-        echo 1 > /proc/lt6911_info/hdmi_power 2>/dev/null || true
-    elif [ "$pt_val" = "1" ] || [ "$pt_val" = "on" ]; then
-        echo "$(date) - Restoring HDMI passthrough: enabled" >>"$LOG_FILE"
-        echo 0 > /proc/lt6911_info/hdmi_power 2>/dev/null || true
-        usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || true
-        echo 1 > /proc/lt6911_info/loopout_power 2>/dev/null || true
-        echo 1 > /proc/lt6911_info/hdmi_power 2>/dev/null || true
-    fi
+    restore_and_load_lt6911
 fi
 
 # WireGuard needs firmware 1.0.12 or later. Take the version from its vX.Y.Z

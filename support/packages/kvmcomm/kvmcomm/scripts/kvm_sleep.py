@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 import os
+import errno
 import signal
 import time
 import fcntl
 import asyncio
 import argparse
+import contextlib
 import logging
 from typing import List, Tuple
 
@@ -68,6 +70,49 @@ async def _write_text(path: str, data: str) -> None:
     await asyncio.to_thread(_write_text_sync, path, data)
 
 
+PROC_DIR = "/proc/lt6911_info"
+HDMI_LOCK_PATH = "/run/kvm/hdmi_power.lock"
+
+
+def _acquire_hdmi_lock_sync(path: str) -> int | None:
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except Exception:
+            os.close(fd)
+            raise
+        return fd
+    except OSError as e:
+        logger.warning(f"Failed to acquire HDMI power lock {path}: {e}")
+        return None
+
+
+def _release_hdmi_lock_sync(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+@contextlib.asynccontextmanager
+async def _hdmi_lock():
+    """Serialize multi-step HDMI/splitter GPIO transitions across processes."""
+    fd = await asyncio.to_thread(_acquire_hdmi_lock_sync, HDMI_LOCK_PATH)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            await asyncio.to_thread(_release_hdmi_lock_sync, fd)
+
+
 async def _write_flag(path: str, on: bool):
     # Errors propagate: the caller must not record a state the hardware never
     # reached. A proc write the driver rejects fails on close, which
@@ -76,7 +121,7 @@ async def _write_flag(path: str, on: bool):
 
 
 async def set_lt86102_power(on: bool):
-    path = "/proc/lt6911_info/hdmi_power"
+    path = f"{PROC_DIR}/hdmi_power"
     try:
         await _write_flag(path, on)
     except FileNotFoundError:
@@ -85,53 +130,34 @@ async def set_lt86102_power(on: bool):
 
 
 async def set_lt6911_power(on: bool):
-    await _write_flag("/proc/lt6911_info/power", on)
+    await _write_flag(f"{PROC_DIR}/power", on)
 
 
-I2C_SLAVE_FORCE = 0x0706
-I2C_DEV = "/dev/i2c-0"
-LT6911_ADDR = 0x2b
+# Settling / verification timings for LT6911D and LT86102UXE.
+LT6911_POR_SETTLE_SEC = 0.30
+HPD_LOW_SETTLE_SEC = 0.25
+SOFT_WAKE_SETTLE_SEC = 0.35
+SOFT_WAKE_LOCK_TIMEOUT = 4.5
+COLD_WAKE_LOCK_TIMEOUT = 6.0
+COLD_WAKE_MAX_RETRIES = 1
 
 
 async def wait_for_lt6911_ready(timeout_sec: float = 2.0) -> bool:
-    """Poll LT6911 over I2C until its internal MCU ACKs and EDID RAM is ready."""
-    loop = asyncio.get_running_loop()
-    start = time.time()
-
-    def probe_i2c() -> bool:
-        try:
-            fd = os.open(I2C_DEV, os.O_RDWR)
-            try:
-                fcntl.ioctl(fd, I2C_SLAVE_FORCE, LT6911_ADDR)
-                os.write(fd, b"\x00")
-                os.read(fd, 1)
-                return True
-            finally:
-                os.close(fd)
-        except OSError:
-            return False
-
-    while time.time() - start < timeout_sec:
-        ready = await loop.run_in_executor(None, probe_i2c)
-        if ready:
-            # Allow internal MCU and EDID RAM to stabilize after power-on reset
-            await asyncio.sleep(0.2)
-            logger.info(f"LT6911 I2C and EDID ready in {(time.time() - start)*1000:.1f}ms")
-            return True
-        await asyncio.sleep(0.015)
-
-    logger.warning("Timed out waiting for LT6911 I2C readiness")
-    return False
+    """Allow LT6911 POR settle cleanly via kernel driver without raw I2C probing."""
+    settle = min(LT6911_POR_SETTLE_SEC, max(timeout_sec, 0.0))
+    if settle > 0:
+        await asyncio.sleep(settle)
+    return True
 
 
 async def wait_for_driver_ready(timeout_sec: float = 30.0) -> bool:
     """Wait for lt6911_manage kernel module to be fully loaded and operational."""
-    start = time.time()
+    start = time.monotonic()
     initstate_path = "/sys/module/lt6911_manage/initstate"
-    power_proc_path = "/proc/lt6911_info/power"
+    power_proc_path = f"{PROC_DIR}/power"
 
     logger.info("Waiting for lt6911_manage driver to be ready...")
-    while time.time() - start < timeout_sec:
+    while time.monotonic() - start < timeout_sec:
         try:
             if os.path.exists(initstate_path) and os.path.exists(power_proc_path):
                 content = (await _read_text(initstate_path)).strip()
@@ -156,29 +182,63 @@ async def _read_flag(path: str) -> bool | None:
         return None
 
 
+_DEFAULT_READ_FLAG = _read_flag
+
+
 async def _read_on(path: str) -> bool:
     return bool(await _read_flag(path))
 
 
 async def get_lt6911_power() -> bool:
-    return await _read_on("/proc/lt6911_info/power")
+    return await _read_on(f"{PROC_DIR}/power")
 
 
 async def get_lt86102_power() -> bool:
-    return await _read_on("/proc/lt6911_info/hdmi_power")
+    return await _read_on(f"{PROC_DIR}/hdmi_power")
 
 
 async def is_passthrough_on() -> bool:
     """HDMI loop-out enabled: a monitor may be fed through the LT86102 splitter."""
-    return await _read_on("/proc/lt6911_info/loopout_power")
+    return await _read_on(f"{PROC_DIR}/loopout_power")
 
 
-async def wait_for_capture_signal(timeout_sec: float) -> bool:
-    """Wait until the capture chip reports a locked input (non-zero width)."""
-    start = time.time()
-    while time.time() - start < timeout_sec:
+async def _read_passthrough_state() -> bool:
+    """Fail-safe loopout_power read: return False only when absent on legacy drivers."""
+    path = f"{PROC_DIR}/loopout_power"
+    val = await _read_flag(path)
+    if val is not None:
+        return val
+    if _read_flag is _DEFAULT_READ_FLAG and not os.path.exists(path):
+        return False
+    raise OSError(errno.EIO, f"Failed to read {path}", path)
+
+
+async def wait_for_capture_signal(
+    timeout_sec: float,
+    min_settle_sec: float = 0.0,
+    cancel_check=None,
+) -> bool:
+    """Wait past POR settle until capture reports stable/new res with non-zero WxH@fps."""
+    if cancel_check and cancel_check():
+        return False
+    if min_settle_sec > 0:
+        await asyncio.sleep(min_settle_sec)
+        if cancel_check and cancel_check():
+            return False
+
+    start = time.monotonic()
+    while time.monotonic() - start < timeout_sec:
+        if cancel_check and cancel_check():
+            return False
         try:
-            if int((await _read_text("/proc/lt6911_info/width")).strip() or "0") > 0:
+            status = (await _read_text(f"{PROC_DIR}/status")).strip()
+            width = int((await _read_text(f"{PROC_DIR}/width")).strip() or "0")
+            height = int((await _read_text(f"{PROC_DIR}/height")).strip() or "0")
+            try:
+                fps = int((await _read_text(f"{PROC_DIR}/fps")).strip() or "0")
+            except FileNotFoundError:
+                fps = 1
+            if status in ("stable", "new res") and width > 0 and height > 0 and fps > 0:
                 return True
         except (OSError, ValueError):
             pass
@@ -186,9 +246,15 @@ async def wait_for_capture_signal(timeout_sec: float) -> bool:
     return False
 
 
-# How long a wake that keeps the splitter powered waits for the capture chip to
-# lock before falling back to an HPD cycle (which makes the source re-train).
-SOFT_WAKE_LOCK_TIMEOUT = 3.0
+async def _cold_reset_hdmi(skip_power_off: bool = False) -> None:
+    """Run reboot-equivalent HPD and capture-chip reset (caller holds _hdmi_lock)."""
+    await set_lt86102_power(False)
+    if not skip_power_off:
+        await set_lt6911_power(False)
+        await asyncio.sleep(HPD_LOW_SETTLE_SEC)
+    await set_lt6911_power(True)
+    await wait_for_lt6911_ready()
+    await set_lt86102_power(True)
 
 class PowerController:
     """
@@ -200,9 +266,13 @@ class PowerController:
         self._queue: asyncio.Queue[Tuple[bool, asyncio.Future]] = asyncio.Queue()
         self._task: asyncio.Task | None = None
         self._current_state: bool | None = None  # None 表示未知（未初始化）
+        self._latest_requested: bool | None = None
         self._stopping = False
         # Last target whose hardware write failed; None once one succeeds.
         self.failed_target: bool | None = None
+
+    def _should_abort_wait(self) -> bool:
+        return self._stopping or self._latest_requested is False
 
     async def start(self, initial_state: bool | None = None):
         """启动 worker，可传入初始状态（如果已知）"""
@@ -210,6 +280,7 @@ class PowerController:
             self._current_state = initial_state
         if self._task is None:
             self._stopping = False
+            self._latest_requested = None
             self._task = asyncio.create_task(self._worker())
             logger.info(f"PowerController started (initial_state={initial_state})")
 
@@ -243,6 +314,7 @@ class PowerController:
         """
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
+        self._latest_requested = on
         await self._queue.put((on, fut))
         return await fut  # 等待 worker 完成该请求
 
@@ -285,8 +357,12 @@ class PowerController:
                     # 也记录错误然后继续循环
                     logger.error(f"Failed to set power: {e}")
                 finally:
-                    # mark queue tasks done if you used task_done elsewhere; here we don't call task_done
-                    pass
+                    if (
+                        desired is False
+                        and self._queue.empty()
+                        and self._latest_requested is False
+                    ):
+                        self._latest_requested = None
                 if self._stopping:
                     break
         except asyncio.CancelledError:
@@ -301,33 +377,73 @@ class PowerController:
             raise
 
     async def _do_set(self, on: bool):
-        capture = await _read_flag("/proc/lt6911_info/power")
-        splitter = await _read_flag("/proc/lt6911_info/hdmi_power")
         if on:
-            if capture is True and splitter is not False:
-                return
-            if capture is True:
-                # Capture chip is up but the splitter (HPD) was dropped by
-                # another writer: raise it so the source drives the link.
-                await set_lt86102_power(True)
-                return
-            if await get_lt86102_power():
-                # Splitter stayed up for passthrough: power only the capture
-                # chip so the loop-out monitor keeps its picture.
-                await set_lt6911_power(True)
-                await wait_for_lt6911_ready()
-                if await wait_for_capture_signal(SOFT_WAKE_LOCK_TIMEOUT):
+            soft_wake = False
+            async with _hdmi_lock():
+                capture = await _read_flag(f"{PROC_DIR}/power")
+                splitter = await _read_flag(f"{PROC_DIR}/hdmi_power")
+                if capture is True and splitter is True:
                     return
-                logger.info("No capture lock after soft wake; cycling HPD")
-            # HPD low while the capture chip comes up, then high so the source
-            # re-reads EDID and re-trains the link.
-            await set_lt86102_power(False)
-            await set_lt6911_power(True)
-            await wait_for_lt6911_ready()
-            await set_lt86102_power(True)
-        else:
-            passthrough = await is_passthrough_on()
-            if capture is False and (passthrough or splitter is not True):
+                if capture is True:
+                    # Capture chip is up but the splitter (HPD) was dropped by
+                    # another writer or failed to read: raise it so the source drives the link.
+                    await set_lt86102_power(True)
+                    return
+                if splitter is True:
+                    # Splitter stayed up for passthrough: power only the capture
+                    # chip so the loop-out monitor keeps its picture.
+                    await set_lt6911_power(True)
+                    await wait_for_lt6911_ready()
+                    soft_wake = True
+                else:
+                    # Cold wake (splitter off or unknown): full HPD low -> POR -> HPD high.
+                    await _cold_reset_hdmi(skip_power_off=(capture is False))
+
+            if soft_wake:
+                if self._should_abort_wait():
+                    return
+                if await wait_for_capture_signal(
+                    SOFT_WAKE_LOCK_TIMEOUT,
+                    min_settle_sec=SOFT_WAKE_SETTLE_SEC,
+                    cancel_check=self._should_abort_wait,
+                ):
+                    return
+                if self._should_abort_wait():
+                    return
+                logger.info("No capture lock after soft wake; running full HDMI cold reset")
+                async with _hdmi_lock():
+                    if self._should_abort_wait():
+                        return
+                    await _cold_reset_hdmi(skip_power_off=False)
+
+            for _attempt in range(COLD_WAKE_MAX_RETRIES):
+                if self._should_abort_wait():
+                    return
+                if await wait_for_capture_signal(
+                    COLD_WAKE_LOCK_TIMEOUT,
+                    min_settle_sec=SOFT_WAKE_SETTLE_SEC,
+                    cancel_check=self._should_abort_wait,
+                ):
+                    return
+                if self._should_abort_wait():
+                    return
+                logger.info("No capture lock after cold wake; retrying HPD cycle")
+                async with _hdmi_lock():
+                    if self._should_abort_wait():
+                        return
+                    capture = await _read_flag(f"{PROC_DIR}/power")
+                    if capture is not True:
+                        return
+                    await set_lt86102_power(False)
+                    await asyncio.sleep(HPD_LOW_SETTLE_SEC)
+                    await set_lt86102_power(True)
+            return
+
+        async with _hdmi_lock():
+            capture = await _read_flag(f"{PROC_DIR}/power")
+            splitter = await _read_flag(f"{PROC_DIR}/hdmi_power")
+            passthrough = await _read_passthrough_state()
+            if capture is False and (passthrough or splitter is False):
                 return
             if passthrough:
                 # Keep the splitter (and the loop-out monitor) running; only
@@ -548,7 +664,7 @@ async def main():
         gstate["ui_ivps_act"] = await is_strip_working()
         logger.info(f"Initial state: venc_act={gstate['venc_act']}, ui_ivps_act={gstate['ui_ivps_act']}")
 
-        await _power_controller.start(initial_state=await _read_flag("/proc/lt6911_info/power"))
+        await _power_controller.start(initial_state=await _read_flag(f"{PROC_DIR}/power"))
 
         # Keep HDMI powered on at startup so host GPU detects monitor and establishes link
         try:
