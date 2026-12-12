@@ -1,10 +1,16 @@
 package common
 
-import "sync/atomic"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 type KvmVision struct {
-	StreamType uint8
-	lastIDR    atomic.Int64
+	StreamType      uint8
+	lastIDR         atomic.Int64
+	lastResSync     atomic.Int64
+	encoderInitOnce sync.Once
+	syncMu          sync.Mutex
 }
 
 const (
