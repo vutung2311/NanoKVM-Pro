@@ -181,7 +181,7 @@ $(VENC_VUI_SHIM): $(VENC_VUI_SHIM_SRC) $(TOOLCHAIN_INI)
 		exit 1; \
 	fi
 	@mkdir -p $(dir $@)
-	@$(CROSS_CC) -O2 -Wall -Wextra -Werror -fPIC -shared -o $@ $< -ldl
+	@$(CROSS_CC) -O2 -Wall -Wextra -Werror -fPIC -shared -o $@ $< -ldl -lpthread
 	@echo -e "$(GREEN)[✓] VENC VUI shim built: $@$(RESET)"
 
 $(TOOLCHAIN_INI):

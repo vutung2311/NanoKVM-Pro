@@ -139,13 +139,14 @@ func (m *WebRTCManager) sendVideoStream() {
 			Duration: timestamp,
 		}
 
+		isKeyframe := result == 3
 		clients := m.getClients()
 		for _, client := range clients {
-			client.track.writeVideo(sample)
+			client.track.writeVideo(sample, isKeyframe, params.Width, params.Height)
 		}
 
 		stream.GetFrameRateCounter().Update()
-		stream.GetFpsGovernor().NoteFrame(len(data), result == 3)
+		stream.GetFpsGovernor().NoteFrame(len(data), isKeyframe)
 	}
 }
 

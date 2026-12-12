@@ -99,3 +99,7 @@ func (k *KvmVision) ReadH264To(width, height, bitRate uint16, alloc func(n int) 
 func (k *KvmVision) ReadH265To(width, height, bitRate uint16, alloc func(n int) []byte) (int, int) {
 	return 0, -1
 }
+
+// RequestIDR is a no-op when built without arm64/cgo video capture support.
+func (k *KvmVision) RequestIDR() {
+}

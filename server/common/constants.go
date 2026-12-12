@@ -1,7 +1,10 @@
 package common
 
+import "sync/atomic"
+
 type KvmVision struct {
 	StreamType uint8
+	lastIDR    atomic.Int64
 }
 
 const (
