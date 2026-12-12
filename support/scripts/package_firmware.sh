@@ -177,6 +177,11 @@ with zipfile.ZipFile('${BASE_AXP}') as z:
     install -D -m 644 "${SUPPORT_DIR}/packages/kvmcomm/etc/systemd/system/ifplugd.service.d/10-kvmcomm-mac.conf" \
         "${stage_dir}/overlay/etc/systemd/system/ifplugd.service.d/10-kvmcomm-mac.conf"
 
+    # Also ship the ifplugd action script so OTA updates pick up static IP and
+    # DHCP fixes alongside /kvmcomm/scripts/static_ip.sh and wifi.sh.
+    install -D -m 755 "${SUPPORT_DIR}/packages/kvmcomm/kvmcomm/overlay/etc/ifplugd/action.d/kvmcomm" \
+        "${stage_dir}/overlay/etc/ifplugd/action.d/kvmcomm"
+
     # Strip host Python bytecode caches and ensure no symlinks exist (update_artifact.go rejects non-regular files)
     find "${stage_dir}/overlay" -type d -name "__pycache__" -prune -exec rm -rf {} +
     find "${stage_dir}/overlay" -type f \( -name "*.pyc" -o -name "*.pyo" \) -delete

@@ -9,6 +9,7 @@
 ### Commands:
 ### try_scan                         Scan for available WiFi networks and display results
 ### try_connect                      Read configuration file and try to connect
+### apply_ip                         Re-apply static IP or DHCP on an active WiFi link
 ### connect_start <SSID> [Password]  Connect to the specified WiFi network (automatically saves the configuration to /etc/kvm/wifi.conf)
 ###                                  Password is optional - omit for open networks
 ### connect_stop                     Disconnect from the current WiFi connection
@@ -66,7 +67,8 @@ for arg in "$@"; do
 done
 
 # Configuration Constants
-readonly TMP_DIR="/dev/shm/tmp/wifi"
+readonly TMP_DIR="${WIFI_TMP_DIR:-/dev/shm/tmp/wifi}"
+readonly WPA_CTRL_DIR="${WPA_CTRL_DIR:-/run/wpa_supplicant}"
 readonly WPA_CONF_FILE="/etc/wpa_supplicant/wpa_supplicant.conf"
 readonly WPA_PID_FILE="${TMP_DIR}/wpa.pid"
 readonly DRIVER="nl80211"
@@ -693,6 +695,7 @@ readonly ENT_ASSOC_WAIT=20   # EAP handshakes are slower; enterprise_connect has
 readonly DHCP_TRIES=3
 readonly DHCP_TIMEOUT=2
 readonly UDHCPC_SCRIPT="/kvmcomm/scripts/udhcpc.script"
+readonly STATIC_IP_SCRIPT="${STATIC_IP_SCRIPT:-/kvmcomm/scripts/static_ip.sh}"
 
 # SSID: 1-32 bytes, no control characters (they cannot round-trip through
 # wpa_cli / wpa_supplicant.conf).
@@ -796,6 +799,28 @@ start_dhcp_background() {
     fi
 }
 
+acquire_ip() {
+    local iface="$1"
+    if [[ -x "$STATIC_IP_SCRIPT" ]] && "$STATIC_IP_SCRIPT" has_config "$iface"; then
+        if "$STATIC_IP_SCRIPT" apply "$iface"; then
+            return 0
+        fi
+        debug_print "[wifi] static IP apply failed on $iface, falling back to DHCP"
+    fi
+    dhcp_acquire "$iface"
+}
+
+restore_ip_background() {
+    local iface="$1"
+    if [[ -x "$STATIC_IP_SCRIPT" ]] && "$STATIC_IP_SCRIPT" has_config "$iface"; then
+        if "$STATIC_IP_SCRIPT" apply "$iface" --no-dad; then
+            return 0
+        fi
+        debug_print "[wifi] static IP restore failed on $iface, falling back to background DHCP"
+    fi
+    start_dhcp_background "$iface"
+}
+
 # Re-select the previous network. Does not wait for association:
 # wpa_supplicant associates on its own and the background DHCP client keeps
 # retrying until it gets a lease, so the device recovers even if the previous
@@ -840,7 +865,7 @@ rollback_wifi() {
     # disabled and saved by disconnect_wifi).
     wpa_cli -i "$WIFI_IFACE" save_config >/dev/null 2>&1
     ip addr flush dev "$WIFI_IFACE" 2>/dev/null || true
-    start_dhcp_background "$WIFI_IFACE"
+    restore_ip_background "$WIFI_IFACE"
     debug_print "[wifi] rollback started for $prev_ssid"
     return 0
 }
@@ -856,7 +881,7 @@ restore_after_failure() {
         wpa_cli -i "$iface" enable_network "$reused_id" >/dev/null 2>&1 || true
         wpa_cli -i "$iface" select_network "$reused_id" >/dev/null 2>&1 || true
         wpa_cli -i "$iface" save_config >/dev/null 2>&1 || true
-        start_dhcp_background "$iface"
+        restore_ip_background "$iface"
     fi
     return 0
 }
@@ -1031,9 +1056,9 @@ connect_wifi() {
         echo "[wifi] association timeout after ${ASSOC_WAIT}s" >&2
         result="assoc"
     else
-        debug_print "[wifi] connection established, requesting IP address via DHCP..."
-        if ! dhcp_acquire "$WIFI_IFACE"; then
-            echo "[wifi] DHCP failed on $WIFI_IFACE" >&2
+        debug_print "[wifi] connection established, configuring IP address..."
+        if ! acquire_ip "$WIFI_IFACE"; then
+            echo "[wifi] IP configuration failed on $WIFI_IFACE" >&2
             result="dhcp"
         fi
     fi
@@ -1228,9 +1253,9 @@ connect_enterprise_wifi() {
         return 1
     fi
 
-    debug_print "[wifi] requesting IP address via DHCP..."
-    if ! dhcp_acquire "$WIFI_IFACE"; then
-        echo "[wifi] DHCP failed on $WIFI_IFACE" >&2
+    debug_print "[wifi] configuring IP address..."
+    if ! acquire_ip "$WIFI_IFACE"; then
+        echo "[wifi] IP configuration failed on $WIFI_IFACE" >&2
         fail_attempt "$WIFI_IFACE" "$id" "$prev_id" "$prev_ssid" ""
         return 1
     fi
@@ -1286,6 +1311,7 @@ disconnect_wifi() {
     fi
 
     ip addr flush dev "${WIFI_IFACE}"
+    [[ -x "$STATIC_IP_SCRIPT" ]] && "$STATIC_IP_SCRIPT" clear_dns "${WIFI_IFACE}" 2>/dev/null || true
 
     # Note: WIFI_CFG_PATH is preserved across normal disconnect/AP-mode transitions.
     # It is only removed on explicit reset or connect_remove operations.
@@ -1599,6 +1625,28 @@ try_previous_wifi() {
     fi
 }
 
+apply_wifi_ip() {
+    local WIFI_IFACE
+    WIFI_IFACE=$(get_wireless_interface) || return 0
+    if pgrep -x hostapd >/dev/null 2>&1; then
+        debug_print "[wifi] AP mode active, skipping apply_ip"
+        return 0
+    fi
+    if [[ ! -S "${WPA_CTRL_DIR}/${WIFI_IFACE}" ]]; then
+        debug_print "[wifi] wpa_supplicant socket not found for $WIFI_IFACE, skipping apply_ip"
+        return 0
+    fi
+    if ! wpa_cli -i "$WIFI_IFACE" status 2>/dev/null | grep -qx 'wpa_state=COMPLETED'; then
+        debug_print "[wifi] $WIFI_IFACE not associated, skipping apply_ip"
+        return 0
+    fi
+
+    stop_dhcp_client "$WIFI_IFACE"
+    ip -4 addr flush dev "$WIFI_IFACE" 2>/dev/null || true
+    [[ -x "$STATIC_IP_SCRIPT" ]] && "$STATIC_IP_SCRIPT" clear_dns "$WIFI_IFACE" 2>/dev/null || true
+    acquire_ip "$WIFI_IFACE" || start_dhcp_background "$WIFI_IFACE"
+}
+
 ARGS=()
 for arg in "$@"; do
     if [[ "$arg" != "-d" && "$arg" != "--debug" ]]; then
@@ -1613,6 +1661,9 @@ case "$1" in
     ;;
 "try_connect")
     try_connect
+    ;;
+"apply_ip")
+    apply_wifi_ip
     ;;
 "connect_start")
     validate_arguments 1 $#

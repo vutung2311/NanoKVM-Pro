@@ -23,8 +23,8 @@ type GetStaticIPRsp struct {
 }
 
 type SetStaticIPReq struct {
-	Enabled bool   `form:"enabled" validate:"omitempty"`
-	IP      string `form:"ip" validate:"omitempty"`
+	Enabled bool   `form:"enabled" json:"enabled" validate:"omitempty"`
+	IP      string `form:"ip" json:"ip" validate:"omitempty"`
 }
 
 type WiFi struct {
