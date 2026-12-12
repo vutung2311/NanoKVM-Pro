@@ -472,15 +472,17 @@ check_device_health() {
 
     # 2. Remote System Info & Current Boot Slot
     local dev_info
-    dev_info=$(ssh "root@${target_host}" "
-        kver=\$(uname -r)
-        uptime_str=\$(uptime | sed 's/.*up \([^,]*\), .*/\1/')
-        reg=\$(devmem 0x2390024 32 2>/dev/null || echo 'unknown')
-        boot=\$(fw_printenv bootsystem 2>/dev/null | cut -d= -f2 || echo 'unknown')
-        root_avail=\$(df -m / | awk 'NR==2 {print \$4}')
-        tmp_avail=\$(df -m /tmp | awk 'NR==2 {print \$4}')
-        echo \"\${kver}|\${uptime_str}|\${reg}|\${boot}|\${root_avail}|\${tmp_avail}\"
-    ")
+    dev_info=$(ssh "root@${target_host}" '
+        DEVMEM=$(command -v devmem 2>/dev/null || echo "busybox devmem")
+        kver=$(uname -r)
+        uptime_str=$(uptime | sed "s/.*up \([^,]*\), .*/\1/")
+        reg=$($DEVMEM 0x2390024 32 2>/dev/null || echo "unknown")
+        boot=$(fw_printenv bootsystem 2>/dev/null | sed -n "s/^bootsystem=//p" | tail -n1)
+        [ -n "$boot" ] || boot="unknown"
+        root_avail=$(df -mP / | awk "NR==2 {print \$4}")
+        tmp_avail=$(df -mP /tmp | awk "NR==2 {print \$4}")
+        echo "${kver}|${uptime_str}|${reg}|${boot}|${root_avail}|${tmp_avail}"
+    ')
 
     local r_kver r_uptime r_reg r_boot r_root_avail r_tmp_avail
     IFS='|' read -r r_kver r_uptime r_reg r_boot r_root_avail r_tmp_avail <<< "${dev_info}"
@@ -675,7 +677,7 @@ flash_slot_b() {
     rm -rf "${tmp_stage}"
 
     echo -e "${CYAN}==> Arming Slot B via native boot registers (0x2390028=0x28, 0x239002C=0x94) and U-Boot...${RESET}"
-    ssh "root@${target_host}" "devmem 0x239002C 32 0x80 && devmem 0x239002C 32 0x14 && devmem 0x2390028 32 0x28 && fw_setenv bootsystem B"
+    ssh "root@${target_host}" 'DEVMEM=$(command -v devmem 2>/dev/null || echo "busybox devmem"); $DEVMEM 0x239002C 32 0x80 && $DEVMEM 0x239002C 32 0x14 && $DEVMEM 0x2390028 32 0x28 && fw_setenv bootsystem B'
     echo -e "${GREEN}[✓] Slot B armed successfully (0x2390024=0x28, bootsystem=B).${RESET}"
     echo -e "${YELLOW}[*] Slot A (/dev/mmcblk0p14 and /dev/mmcblk0p12) remains untouched as failsafe.${RESET}"
     echo -e "${YELLOW}[*] To reboot now: ssh root@${target_host} 'sync && reboot'${RESET}"
@@ -693,11 +695,11 @@ switch_boot_slot() {
     slot=$(echo "${slot}" | tr '[:lower:]' '[:upper:]')
     if [[ "${slot}" == "A" ]]; then
         echo -e "${CYAN}==> Setting active boot slot to A on ${target_host}...${RESET}"
-        ssh "root@${target_host}" "devmem 0x239002C 32 0x80 && devmem 0x239002C 32 0x28 && devmem 0x2390028 32 0x14 && fw_setenv bootsystem A"
+        ssh "root@${target_host}" 'DEVMEM=$(command -v devmem 2>/dev/null || echo "busybox devmem"); $DEVMEM 0x239002C 32 0x80 && $DEVMEM 0x239002C 32 0x28 && $DEVMEM 0x2390028 32 0x14 && fw_setenv bootsystem A'
         echo -e "${GREEN}[✓] Slot A set (0x2390024=0x14, bootsystem=A).${RESET}"
     elif [[ "${slot}" == "B" ]]; then
         echo -e "${CYAN}==> Setting active boot slot to B on ${target_host}...${RESET}"
-        ssh "root@${target_host}" "devmem 0x239002C 32 0x80 && devmem 0x239002C 32 0x14 && devmem 0x2390028 32 0x28 && fw_setenv bootsystem B"
+        ssh "root@${target_host}" 'DEVMEM=$(command -v devmem 2>/dev/null || echo "busybox devmem"); $DEVMEM 0x239002C 32 0x80 && $DEVMEM 0x239002C 32 0x14 && $DEVMEM 0x2390028 32 0x28 && fw_setenv bootsystem B'
         echo -e "${GREEN}[✓] Slot B set (0x2390024=0x28, bootsystem=B).${RESET}"
     else
         echo -e "${RED}Invalid slot '${slot}'. Must be A or B.${RESET}"
