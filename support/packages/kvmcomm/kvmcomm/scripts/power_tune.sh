@@ -14,6 +14,7 @@ DEV_ZRAM="${DEV_ZRAM:-/dev/zram0}"
 MKSWAP_BIN="${MKSWAP_BIN:-mkswap}"
 SWAPON_BIN="${SWAPON_BIN:-swapon}"
 SYSCTL_BIN="${SYSCTL_BIN:-sysctl}"
+TC_BIN="${TC_BIN:-tc}"
 
 set_devfreq_hz() {
     local dev="$1"
@@ -84,20 +85,63 @@ setup_zram() {
     echo "power_tune: activated $DEV_ZRAM (${target_kb} KiB, prio 100)"
 }
 
+set_sysctl_exact() {
+    local key="$1" proc_rel="$2" value="$3"
+    local path="$PROC_ROOT/sys/$proc_rel" cur=""
+
+    [ -r "$path" ] || return 0
+    cur=$(cat "$path" 2>/dev/null)
+    [ "$cur" = "$value" ] && return 0
+
+    if "$SYSCTL_BIN" -w "${key}=${value}" >/dev/null; then
+        echo "power_tune: $key -> $value"
+    fi
+}
+
+set_sysctl_min() {
+    local key="$1" proc_rel="$2" min_value="$3"
+    local path="$PROC_ROOT/sys/$proc_rel" cur=""
+
+    [ -r "$path" ] || return 0
+    cur=$(cat "$path" 2>/dev/null)
+    [ "$cur" -eq "$cur" ] 2>/dev/null || return 0
+    [ "$cur" -lt "$min_value" ] || return 0
+
+    if "$SYSCTL_BIN" -w "${key}=${min_value}" >/dev/null; then
+        echo "power_tune: $key -> $min_value"
+    fi
+}
+
 setup_tcp_bbr() {
     local avail="$PROC_ROOT/sys/net/ipv4/tcp_available_congestion_control"
-    local cur_file="$PROC_ROOT/sys/net/ipv4/tcp_congestion_control"
-    local cur=""
 
     [ -r "$avail" ] && grep -qw bbr "$avail" || return 0
+    set_sysctl_exact net.ipv4.tcp_congestion_control net/ipv4/tcp_congestion_control bbr
+}
 
-    if [ -r "$cur_file" ]; then
-        cur=$(cat "$cur_file" 2>/dev/null)
-        [ "$cur" = "bbr" ] && return 0
-    fi
+setup_network_tuning() {
+    local avail="$PROC_ROOT/sys/net/ipv4/tcp_available_congestion_control"
+    local qdisc_info=""
 
-    if "$SYSCTL_BIN" -w net.ipv4.tcp_congestion_control=bbr >/dev/null; then
-        echo "power_tune: tcp_congestion_control -> bbr"
+    # Keep wlan0 on lightweight default qdisc instead of 257x fq_codel hash tables.
+    set_sysctl_exact net.core.default_qdisc net/core/default_qdisc pfifo_fast
+    set_sysctl_min net.core.rmem_max net/core/rmem_max 1048576
+    set_sysctl_min net.core.wmem_max net/core/wmem_max 1048576
+    set_sysctl_exact net.ipv4.tcp_notsent_lowat net/ipv4/tcp_notsent_lowat 131072
+    set_sysctl_exact net.ipv4.tcp_slow_start_after_idle net/ipv4/tcp_slow_start_after_idle 0
+
+    # Pair BBR with sch_fq pacing on wired eth0 only (never touch wlan0's 257 TXQs).
+    [ -d "$SYSFS_ROOT/class/net/eth0" ] || return 0
+    [ -r "$avail" ] && grep -qw bbr "$avail" || return 0
+    command -v "$TC_BIN" >/dev/null 2>&1 || return 0
+
+    qdisc_info=$("$TC_BIN" qdisc show dev eth0 2>/dev/null) || return 0
+    case "$qdisc_info" in
+        *"qdisc fq "*) return 0 ;;
+    esac
+
+    if "$TC_BIN" qdisc replace dev eth0 root fq 2>/dev/null; then
+        echo "power_tune: eth0 qdisc -> fq"
     fi
 }
 
@@ -109,5 +153,6 @@ set_devfreq_hz 4010000.venc 416000000
 
 setup_zram
 setup_tcp_bbr
+setup_network_tuning
 
 exit 0

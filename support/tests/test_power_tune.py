@@ -29,6 +29,8 @@ class PowerTuneHarness:
         self.dev_zram = tmp / "dev_zram0"
         self.bin = tmp / "bin"
         self.log = tmp / "calls.log"
+        self.tc_state = tmp / "tc_eth0"
+        self.tc_bin = ""
         self.sys.mkdir()
         self.proc.mkdir()
         self.bin.mkdir()
@@ -40,6 +42,22 @@ class PowerTuneHarness:
             )
             stub.chmod(0o755)
             self.stubs[tool] = str(stub)
+        tc_stub = self.bin / "tc"
+        tc_stub.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"qdisc\" ] && [ \"$2\" = \"show\" ]; then\n"
+            f"  [ -r \"{self.tc_state}\" ] && cat \"{self.tc_state}\" && exit 0\n"
+            "  exit 1\n"
+            "fi\n"
+            f"echo \"tc $*\" >> \"{self.log}\"\n"
+            "if [ \"$1\" = \"qdisc\" ] && [ \"$2\" = \"replace\" ] && [ \"$6\" = \"fq\" ]; then\n"
+            f"  echo \"qdisc fq 8001: root refcnt 2 limit 10000p\" > \"{self.tc_state}\"\n"
+            "fi\n"
+            "exit 0\n"
+        )
+        tc_stub.chmod(0o755)
+        self.stubs["tc"] = str(tc_stub)
+        self.tc_bin = self.stubs["tc"]
 
     def setup_devfreq(self, initial_freqs=None, sentinel="INITIAL"):
         base = self.sys / "class" / "devfreq"
@@ -69,11 +87,38 @@ class PowerTuneHarness:
         vmdir.mkdir(parents=True)
         (vmdir / "swappiness").write_text(f"{swappiness}\n")
 
-    def setup_tcp(self, avail="reno bbr cubic", cur="cubic"):
+    def setup_tcp(
+        self,
+        avail="reno bbr cubic",
+        cur="cubic",
+        default_qdisc="fq_codel",
+        rmem_max=212992,
+        wmem_max=212992,
+        notsent_lowat=-1,
+        slow_start=1,
+        eth0=False,
+        eth0_qdisc="qdisc pfifo_fast 0: root refcnt 2 bands 3\n",
+    ):
+        core = self.proc / "sys" / "net" / "core"
         ipv4 = self.proc / "sys" / "net" / "ipv4"
-        ipv4.mkdir(parents=True)
+        core.mkdir(parents=True, exist_ok=True)
+        ipv4.mkdir(parents=True, exist_ok=True)
+        if default_qdisc is not None:
+            (core / "default_qdisc").write_text(f"{default_qdisc}\n")
+        if rmem_max is not None:
+            (core / "rmem_max").write_text(f"{rmem_max}\n")
+        if wmem_max is not None:
+            (core / "wmem_max").write_text(f"{wmem_max}\n")
         (ipv4 / "tcp_available_congestion_control").write_text(f"{avail}\n")
         (ipv4 / "tcp_congestion_control").write_text(f"{cur}\n")
+        if notsent_lowat is not None:
+            (ipv4 / "tcp_notsent_lowat").write_text(f"{notsent_lowat}\n")
+        if slow_start is not None:
+            (ipv4 / "tcp_slow_start_after_idle").write_text(f"{slow_start}\n")
+        if eth0:
+            (self.sys / "class" / "net" / "eth0").mkdir(parents=True, exist_ok=True)
+            if eth0_qdisc is not None:
+                self.tc_state.write_text(eth0_qdisc)
 
     def run(self):
         env = os.environ.copy()
@@ -85,6 +130,7 @@ class PowerTuneHarness:
                 "MKSWAP_BIN": self.stubs["mkswap"],
                 "SWAPON_BIN": self.stubs["swapon"],
                 "SYSCTL_BIN": self.stubs["sysctl"],
+                "TC_BIN": self.tc_bin,
             }
         )
         return subprocess.run(
@@ -111,7 +157,7 @@ class TestPowerTune(unittest.TestCase):
             h = PowerTuneHarness(Path(td))
             h.setup_devfreq()
             h.setup_zram(mem_kb=773632, disksize=0, swaps_active=False, swappiness=100)
-            h.setup_tcp(avail="reno bbr cubic", cur="cubic")
+            h.setup_tcp(avail="reno bbr cubic", cur="cubic", eth0=True)
 
             res = h.run()
             self.assertEqual(res.returncode, 0, msg=res.stderr)
@@ -138,6 +184,12 @@ class TestPowerTune(unittest.TestCase):
                     f"swapon -p 100 {h.dev_zram}",
                     "sysctl -w vm.swappiness=60",
                     "sysctl -w net.ipv4.tcp_congestion_control=bbr",
+                    "sysctl -w net.core.default_qdisc=pfifo_fast",
+                    "sysctl -w net.core.rmem_max=1048576",
+                    "sysctl -w net.core.wmem_max=1048576",
+                    "sysctl -w net.ipv4.tcp_notsent_lowat=131072",
+                    "sysctl -w net.ipv4.tcp_slow_start_after_idle=0",
+                    "tc qdisc replace dev eth0 root fq",
                 ],
             )
 
@@ -170,7 +222,17 @@ class TestPowerTune(unittest.TestCase):
             }
             h.setup_devfreq(initial_freqs=targets, sentinel="UNTOUCHED")
             h.setup_zram(mem_kb=773632, disksize=198049792, swaps_active=True, swappiness=60)
-            h.setup_tcp(avail="reno bbr cubic", cur="bbr")
+            h.setup_tcp(
+                avail="reno bbr cubic",
+                cur="bbr",
+                default_qdisc="pfifo_fast",
+                rmem_max=1048576,
+                wmem_max=1048576,
+                notsent_lowat=131072,
+                slow_start=0,
+                eth0=True,
+                eth0_qdisc="qdisc fq 8001: root refcnt 2 limit 10000p\n",
+            )
 
             res = h.run()
             self.assertEqual(res.returncode, 0, msg=res.stderr)
@@ -179,10 +241,52 @@ class TestPowerTune(unittest.TestCase):
                 got = (h.sys / "class/devfreq" / dev / "userspace/set_freq").read_text()
                 self.assertEqual(got, "UNTOUCHED", msg=dev)
 
+    def test_preserves_higher_rmem_wmem_and_skips_tc_without_bbr_or_tool(self):
+        with tempfile.TemporaryDirectory() as td:
+            h = PowerTuneHarness(Path(td))
+            h.setup_tcp(
+                avail="reno cubic",
+                cur="cubic",
+                default_qdisc="pfifo_fast",
+                rmem_max=2097152,
+                wmem_max=2097152,
+                notsent_lowat=131072,
+                slow_start=0,
+                eth0=True,
+            )
+            res = h.run()
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertEqual(h.calls(), [])
+
+        with tempfile.TemporaryDirectory() as td:
+            h = PowerTuneHarness(Path(td))
+            h.tc_bin = "/nonexistent/tc"
+            h.setup_tcp(
+                avail="reno bbr cubic",
+                cur="bbr",
+                default_qdisc="pfifo_fast",
+                rmem_max=2097152,
+                wmem_max=2097152,
+                notsent_lowat=131072,
+                slow_start=0,
+                eth0=True,
+            )
+            res = h.run()
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertEqual(h.calls(), [])
+
     def test_graceful_degradation_older_kernel(self):
         with tempfile.TemporaryDirectory() as td:
             h = PowerTuneHarness(Path(td))
-            h.setup_tcp(avail="reno cubic", cur="cubic")
+            h.setup_tcp(
+                avail="reno cubic",
+                cur="cubic",
+                default_qdisc=None,
+                rmem_max=None,
+                wmem_max=None,
+                notsent_lowat=None,
+                slow_start=None,
+            )
             res = h.run()
             self.assertEqual(res.returncode, 0, msg=res.stderr)
             self.assertEqual(h.calls(), [])
