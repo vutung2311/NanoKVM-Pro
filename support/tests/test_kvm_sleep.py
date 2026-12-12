@@ -39,19 +39,55 @@ class FakeHw:
         self.writes = []
         self._tmp = tempfile.TemporaryDirectory()
         weakref.finalize(self, self._tmp.cleanup)
+        self._mod = mod
         mod.PROC_DIR = self._tmp.name
         mod.HDMI_LOCK_PATH = os.path.join(self._tmp.name, "hdmi_power.lock")
+        mod.USB_GADGET_DIR = os.path.join(self._tmp.name, "usb_gadget_g0")
+        mod.UDC_CLASS_DIR = os.path.join(self._tmp.name, "udc")
         mod.LT6911_POR_SETTLE_SEC = 0.005
         mod.HPD_LOW_SETTLE_SEC = 0.005
         mod.RETRY_HPD_LOW_SETTLE_SEC = 0.005
         mod.SOFT_WAKE_SETTLE_SEC = 0.005
         mod.SOFT_WAKE_LOCK_TIMEOUT = 0.03
         mod.COLD_WAKE_LOCK_TIMEOUT = 0.03
+        mod.RETRY_WAKE_LOCK_TIMEOUT = 0.03
+        mod.USB_WAKE_BOUNCE_SEC = 0.005
+        mod.USB_WAKE_LOCK_TIMEOUT = 0.03
+        self.soft_connect_writes = []
+        self._real_write_text_sync = mod._write_text_sync
+
+        def wrapped_write_sync(path, data):
+            if os.path.basename(path) == "soft_connect":
+                self.soft_connect_writes.append(data)
+            return self._real_write_text_sync(path, data)
+
+        mod._write_text_sync = wrapped_write_sync
         mod._read_flag = self.read
         mod._write_flag = self.write
         mod._read_on = self.read_bool
         mod.wait_for_lt6911_ready = self.noop
         mod.wait_for_capture_signal = self.noop_true
+
+    def setup_usb_gadget(self, udc="8000000.dwc3", state="configured", has_hid=True, mass_storage_file=None):
+        g_dir = self._mod.USB_GADGET_DIR
+        cfg_dir = os.path.join(g_dir, "configs", "c.1")
+        os.makedirs(cfg_dir, exist_ok=True)
+        with open(os.path.join(g_dir, "UDC"), "w") as f:
+            f.write(f"{udc}\n" if udc else "")
+        if has_hid:
+            os.makedirs(os.path.join(cfg_dir, "hid.GS0"), exist_ok=True)
+        if mass_storage_file is not None:
+            lun_dir = os.path.join(cfg_dir, "mass_storage.disk0", "lun.0")
+            os.makedirs(lun_dir, exist_ok=True)
+            with open(os.path.join(lun_dir, "file"), "w") as f:
+                f.write(mass_storage_file)
+        if udc:
+            udc_dir = os.path.join(self._mod.UDC_CLASS_DIR, udc)
+            os.makedirs(udc_dir, exist_ok=True)
+            with open(os.path.join(udc_dir, "state"), "w") as f:
+                f.write(f"{state}\n")
+            with open(os.path.join(udc_dir, "soft_connect"), "w") as f:
+                f.write("")
 
     async def noop(self, *a, **k):
         return True
@@ -353,6 +389,71 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         await self.pc.set(True)
         self.assertEqual(hw.writes, [("hdmi_power", True)])
         self.assertTrue(hw.flags["hdmi_power"])
+
+    async def test_usb_hid_wake_fallback_bounces_soft_connect_when_hdmi_retry_fails(self):
+        hw = FakeHw(self.mod, power=False, hdmi_power=False)
+        hw.setup_usb_gadget()
+        outcomes = iter([False, False, True])
+
+        async def mock_wait(*a, **k):
+            return next(outcomes)
+
+        self.mod.wait_for_capture_signal = mock_wait
+        await self.pc.start()
+        await self.pc.set(True)
+        self.assertEqual(hw.soft_connect_writes, ["disconnect\n", "connect\n"])
+
+    async def test_usb_hid_wake_fallback_not_called_when_hdmi_retry_succeeds(self):
+        hw = FakeHw(self.mod, power=False, hdmi_power=False)
+        hw.setup_usb_gadget()
+        outcomes = iter([False, True])
+
+        async def mock_wait(*a, **k):
+            return next(outcomes)
+
+        self.mod.wait_for_capture_signal = mock_wait
+        await self.pc.start()
+        await self.pc.set(True)
+        self.assertEqual(hw.soft_connect_writes, [])
+
+    async def test_usb_hid_wake_fallback_skips_when_mass_storage_active(self):
+        hw = FakeHw(self.mod, power=False, hdmi_power=False)
+        hw.setup_usb_gadget(mass_storage_file="/exfat.img\n")
+
+        async def never_lock(*a, **k):
+            return False
+
+        self.mod.wait_for_capture_signal = never_lock
+        await self.pc.start()
+        await self.pc.set(True)
+        self.assertEqual(hw.soft_connect_writes, [])
+
+    async def test_usb_hid_wake_fallback_skips_when_udc_not_attached(self):
+        hw = FakeHw(self.mod, power=False, hdmi_power=False)
+        hw.setup_usb_gadget(state="not attached")
+
+        async def never_lock(*a, **k):
+            return False
+
+        self.mod.wait_for_capture_signal = never_lock
+        await self.pc.start()
+        await self.pc.set(True)
+        self.assertEqual(hw.soft_connect_writes, [])
+
+    async def test_usb_hid_wake_fallback_reconnects_on_cancel(self):
+        hw = FakeHw(self.mod, power=False, hdmi_power=False)
+        hw.setup_usb_gadget()
+        self.mod.USB_WAKE_BOUNCE_SEC = 0.5
+        task = asyncio.create_task(self.mod._bounce_usb_hid())
+        for _ in range(100):
+            if hw.soft_connect_writes:
+                break
+            await asyncio.sleep(0.005)
+        self.assertEqual(hw.soft_connect_writes, ["disconnect\n"])
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(hw.soft_connect_writes, ["disconnect\n", "connect\n"])
 
 
 class SigtermTests(unittest.TestCase):
