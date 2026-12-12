@@ -84,6 +84,11 @@ bash /soc/scripts/auto_load_all_drv.sh
 
 bash /soc/scripts/npu_set_bw_limiter.sh start
 
+# Scale unused/over-clocked multimedia devfreq domains, enable ZRAM LZ4 swap, and switch TCP to BBR.
+if [ -x /kvmcomm/scripts/power_tune.sh ]; then
+    /kvmcomm/scripts/power_tune.sh
+fi
+
 # Rotary encoder pinmux.
 devmem 0x10030028 32 0x000006A0
 
