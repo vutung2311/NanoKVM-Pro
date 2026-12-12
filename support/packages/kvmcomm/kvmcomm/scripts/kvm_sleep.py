@@ -74,6 +74,8 @@ async def _write_text(path: str, data: str) -> None:
 
 PROC_DIR = "/proc/lt6911_info"
 HDMI_LOCK_PATH = "/run/kvm/hdmi_power.lock"
+USB_GADGET_DIR = "/sys/kernel/config/usb_gadget/g0"
+UDC_CLASS_DIR = "/sys/class/udc"
 
 
 def _acquire_hdmi_lock_sync(path: str) -> int | None:
@@ -143,6 +145,9 @@ SOFT_WAKE_SETTLE_SEC = 0.35
 SOFT_WAKE_LOCK_TIMEOUT = 4.5
 COLD_WAKE_LOCK_TIMEOUT = 6.0
 COLD_WAKE_MAX_RETRIES = 1
+RETRY_WAKE_LOCK_TIMEOUT = 4.5
+USB_WAKE_BOUNCE_SEC = 2.0
+USB_WAKE_LOCK_TIMEOUT = 6.0
 
 
 async def wait_for_lt6911_ready(timeout_sec: float = 2.0) -> bool:
@@ -262,6 +267,91 @@ async def _cold_reset_hdmi(
     await set_lt6911_power(True)
     await wait_for_lt6911_ready()
     await set_lt86102_power(True)
+
+
+def _find_safe_soft_connect_path() -> str | None:
+    """Return UDC soft_connect sysfs path only when an attached HID gadget can bounce safely."""
+    try:
+        udc_name = _read_text_sync(os.path.join(USB_GADGET_DIR, "UDC")).strip()
+    except OSError:
+        return None
+    if not udc_name:
+        return None
+
+    udc_dir = os.path.join(UDC_CLASS_DIR, udc_name)
+    try:
+        state = _read_text_sync(os.path.join(udc_dir, "state")).strip()
+    except OSError:
+        return None
+    if state not in ("configured", "suspended"):
+        return None
+
+    soft_connect = os.path.join(udc_dir, "soft_connect")
+    if not os.path.exists(soft_connect):
+        return None
+
+    cfg_dir = os.path.join(USB_GADGET_DIR, "configs", "c.1")
+    if not os.path.isdir(cfg_dir):
+        return None
+
+    has_hid = False
+    try:
+        entries = os.listdir(cfg_dir)
+    except OSError:
+        return None
+    for name in entries:
+        if name.startswith("hid."):
+            has_hid = True
+        elif name.startswith("mass_storage."):
+            func_dir = os.path.join(cfg_dir, name)
+            try:
+                sub_entries = os.listdir(func_dir)
+            except OSError:
+                logger.warning(f"Skipping USB HID wake bounce: unreadable {func_dir}")
+                return None
+            for sub in sub_entries:
+                if not sub.startswith("lun."):
+                    continue
+                try:
+                    backing = _read_text_sync(os.path.join(func_dir, sub, "file")).strip()
+                except OSError:
+                    continue
+                if backing:
+                    logger.warning(
+                        f"Skipping USB HID wake bounce: active mass_storage backing store ({backing})"
+                    )
+                    return None
+    if not has_hid:
+        return None
+
+    return soft_connect
+
+
+async def _bounce_usb_hid(cancel_check=None) -> bool:
+    """Temporarily drop and re-assert D+ pull-up via soft_connect without unbinding f_hid."""
+    if cancel_check and cancel_check():
+        return False
+    soft_connect = await asyncio.to_thread(_find_safe_soft_connect_path)
+    if not soft_connect:
+        return False
+
+    logger.info(
+        f"Bouncing USB gadget via {soft_connect} ({USB_WAKE_BOUNCE_SEC:.1f}s) to wake host"
+    )
+    try:
+        await _write_text(soft_connect, "disconnect\n")
+    except OSError as e:
+        logger.warning(f"Failed to disconnect USB gadget via {soft_connect}: {e}")
+        return False
+
+    try:
+        await asyncio.sleep(USB_WAKE_BOUNCE_SEC)
+    finally:
+        try:
+            _write_text_sync(soft_connect, "connect\n")
+        except OSError as e:
+            logger.error(f"Failed to reconnect USB gadget via {soft_connect}: {e}")
+    return True
 
 class PowerController:
     """
@@ -423,6 +513,7 @@ class PowerController:
                         return
                     await _cold_reset_hdmi(skip_power_off=False)
 
+            ran_cold_retry = False
             for _attempt in range(COLD_WAKE_MAX_RETRIES):
                 if self._should_abort_wait():
                     return
@@ -445,6 +536,34 @@ class PowerController:
                         skip_power_off=False,
                         low_settle_sec=RETRY_HPD_LOW_SETTLE_SEC,
                     )
+                    ran_cold_retry = True
+
+            if not ran_cold_retry or self._should_abort_wait():
+                return
+            if await wait_for_capture_signal(
+                RETRY_WAKE_LOCK_TIMEOUT,
+                min_settle_sec=SOFT_WAKE_SETTLE_SEC,
+                cancel_check=self._should_abort_wait,
+            ):
+                return
+            async with _hdmi_lock():
+                if self._should_abort_wait():
+                    return
+                capture = await _read_flag(f"{PROC_DIR}/power")
+                if capture is not True:
+                    return
+            logger.info("No capture lock after HDMI cold reset retry; attempting USB HID soft_connect wake fallback")
+            if await _bounce_usb_hid(cancel_check=self._should_abort_wait):
+                if self._should_abort_wait():
+                    return
+                if await wait_for_capture_signal(
+                    USB_WAKE_LOCK_TIMEOUT,
+                    min_settle_sec=SOFT_WAKE_SETTLE_SEC,
+                    cancel_check=self._should_abort_wait,
+                ):
+                    logger.info("Capture locked after USB HID soft_connect wake")
+                else:
+                    logger.warning("Capture still unlocked after USB HID soft_connect wake")
             return
 
         async with _hdmi_lock():
