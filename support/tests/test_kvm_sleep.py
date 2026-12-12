@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import weakref
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "packages/kvmcomm/kvmcomm/scripts/kvm_sleep.py"
@@ -34,21 +35,36 @@ class FakeHw:
         self.flags = {"power": False, "hdmi_power": False, "loopout_power": False}
         self.flags.update(flags)
         self.fail = set()
+        self.read_none = set()
         self.writes = []
+        self._tmp = tempfile.TemporaryDirectory()
+        weakref.finalize(self, self._tmp.cleanup)
+        mod.PROC_DIR = self._tmp.name
+        mod.HDMI_LOCK_PATH = os.path.join(self._tmp.name, "hdmi_power.lock")
+        mod.HPD_LOW_SETTLE_SEC = 0.005
+        mod.SOFT_WAKE_SETTLE_SEC = 0.005
+        mod.SOFT_WAKE_LOCK_TIMEOUT = 0.03
+        mod.COLD_WAKE_LOCK_TIMEOUT = 0.03
         mod._read_flag = self.read
         mod._write_flag = self.write
-        mod._read_on = lambda p: self.read(p)
+        mod._read_on = self.read_bool
         mod.wait_for_lt6911_ready = self.noop
         mod.wait_for_capture_signal = self.noop_true
 
-    async def noop(self, *a):
+    async def noop(self, *a, **k):
         return True
 
-    async def noop_true(self, *a):
+    async def noop_true(self, *a, **k):
         return True
 
     async def read(self, path):
-        return self.flags.get(os.path.basename(path))
+        name = os.path.basename(path)
+        if name in self.read_none:
+            return None
+        return self.flags.get(name)
+
+    async def read_bool(self, path):
+        return bool(await self.read(path))
 
     async def write(self, path, on):
         name = os.path.basename(path)
@@ -157,6 +173,125 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         await self.pc.start()
         await self.pc.set(False)
         self.assertFalse(hw.flags["power"])
+        self.assertTrue(hw.flags["hdmi_power"])
+
+    async def test_wait_for_capture_signal_requires_valid_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.mod.PROC_DIR = tmp
+            for name, val in [
+                ("status", "disappear\n"),
+                ("width", "2560\n"),
+                ("height", "1440\n"),
+                ("fps", "59\n"),
+            ]:
+                with open(os.path.join(tmp, name), "w") as f:
+                    f.write(val)
+            # Stale width while status is disappear must not count as locked.
+            self.assertFalse(await self.mod.wait_for_capture_signal(0.05, min_settle_sec=0.0))
+
+            # status=stable but fps=0 must not count as locked.
+            with open(os.path.join(tmp, "status"), "w") as f:
+                f.write("stable\n")
+            with open(os.path.join(tmp, "fps"), "w") as f:
+                f.write("0\n")
+            self.assertFalse(await self.mod.wait_for_capture_signal(0.05, min_settle_sec=0.0))
+
+            # Valid non-zero mode with stable or new res locks immediately.
+            with open(os.path.join(tmp, "fps"), "w") as f:
+                f.write("59\n")
+            self.assertTrue(await self.mod.wait_for_capture_signal(0.05, min_settle_sec=0.0))
+            with open(os.path.join(tmp, "status"), "w") as f:
+                f.write("new res\n")
+            self.assertTrue(await self.mod.wait_for_capture_signal(0.05, min_settle_sec=0.0))
+
+    async def test_soft_wake_timeout_runs_full_cold_reset(self):
+        hw = FakeHw(self.mod, power=False, hdmi_power=True, loopout_power=True)
+        outcomes = iter([False, True])
+
+        async def mock_wait(*a, **k):
+            return next(outcomes)
+
+        self.mod.wait_for_capture_signal = mock_wait
+        await self.pc.start()
+        await self.pc.set(True)
+        self.assertEqual(
+            hw.writes,
+            [
+                ("power", True),
+                ("hdmi_power", False),
+                ("power", False),
+                ("power", True),
+                ("hdmi_power", True),
+            ],
+        )
+
+    async def test_cold_wake_retries_once_when_unlocked(self):
+        hw = FakeHw(self.mod, power=False, hdmi_power=False)
+
+        async def never_lock(*a, **k):
+            return False
+
+        self.mod.wait_for_capture_signal = never_lock
+        await self.pc.start()
+        await self.pc.set(True)
+        self.assertEqual(
+            hw.writes,
+            [
+                ("hdmi_power", False),
+                ("power", True),
+                ("hdmi_power", True),
+                ("hdmi_power", False),
+                ("hdmi_power", True),
+            ],
+        )
+
+    async def test_cold_wake_aborts_wait_when_sleep_queued(self):
+        hw = FakeHw(self.mod, power=False, hdmi_power=False)
+        sleep_task = None
+
+        async def queue_sleep_during_wait(*a, **k):
+            nonlocal sleep_task
+            cancel_check = k.get("cancel_check")
+            if sleep_task is None:
+                sleep_task = asyncio.create_task(self.pc.set(False))
+                await asyncio.sleep(0)
+            return False if (cancel_check and cancel_check()) else False
+
+        self.mod.wait_for_capture_signal = queue_sleep_during_wait
+        await self.pc.start()
+        await self.pc.set(True)
+        self.assertIsNotNone(sleep_task)
+        await sleep_task
+        # No HPD retry fired while aborting to sleep; final state is asleep.
+        self.assertEqual(
+            hw.writes,
+            [
+                ("hdmi_power", False),
+                ("power", True),
+                ("hdmi_power", True),
+                ("hdmi_power", False),
+                ("power", False),
+            ],
+        )
+        self.assertFalse(hw.flags["power"])
+        self.assertFalse(hw.flags["hdmi_power"])
+
+    async def test_passthrough_read_error_fails_safe_on_sleep(self):
+        hw = FakeHw(self.mod, power=True, hdmi_power=True, loopout_power=True)
+        hw.read_none.add("loopout_power")
+        await self.pc.start()
+        with self.assertRaises(OSError):
+            await self.pc.set(False)
+        self.assertIs(self.pc.failed_target, False)
+        self.assertEqual(hw.writes, [])
+        self.assertTrue(hw.flags["hdmi_power"])
+
+    async def test_unknown_splitter_on_wake_does_not_short_circuit(self):
+        hw = FakeHw(self.mod, power=True, hdmi_power=False)
+        hw.read_none.add("hdmi_power")
+        await self.pc.start()
+        await self.pc.set(True)
+        self.assertEqual(hw.writes, [("hdmi_power", True)])
         self.assertTrue(hw.flags["hdmi_power"])
 
 

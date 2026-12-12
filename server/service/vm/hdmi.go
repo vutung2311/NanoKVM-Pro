@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"NanoKVM-Server/proto"
@@ -18,6 +19,7 @@ var (
 	LT6911HdmiPower           = "/proc/lt6911_info/hdmi_power"
 	LT6911LoopoutPower        = "/proc/lt6911_info/loopout_power"
 	HdmiPassthroughConfigFile = "/etc/kvm/hdmi_passthrough"
+	HdmiPowerLockFile         = "/run/kvm/hdmi_power.lock"
 )
 
 func (s *Service) GetHdmiCapture(c *gin.Context) {
@@ -49,7 +51,12 @@ func (s *Service) SetHdmiCapture(c *gin.Context) {
 		status = "on"
 	}
 
-	if err := os.WriteFile(LT6911Power, []byte(status), 0644); err != nil {
+	passthroughMu.Lock()
+	defer passthroughMu.Unlock()
+
+	if err := withHdmiLock(func() error {
+		return os.WriteFile(LT6911Power, []byte(status), 0644)
+	}); err != nil {
 		rsp.ErrRsp(c, -2, "failed to set HDMI capture status")
 		return
 	}
@@ -96,13 +103,14 @@ func (s *Service) SetHdmiPassthrough(c *gin.Context) {
 
 	var err error
 	var configVal string
-	if req.Enabled {
-		err = enableHdmiPassthrough()
-		configVal = "on"
-	} else {
-		err = disableHdmiPassthrough()
+	err = withHdmiLock(func() error {
+		if req.Enabled {
+			configVal = "on"
+			return enableHdmiPassthrough()
+		}
 		configVal = "off"
-	}
+		return disableHdmiPassthrough()
+	})
 
 	if err != nil {
 		rsp.ErrRsp(c, -2, "failed to set HDMI passthrough status")
@@ -177,6 +185,32 @@ func saveHdmiPassthroughConfig(val string) error {
 // mixed state.
 var passthroughMu sync.Mutex
 
+// withHdmiLock serializes HDMI/splitter procfs writes with kvm_sleep.py and
+// kvmcomm.sh via flock so two writers never interleave a power sequence.
+func withHdmiLock(fn func() error) error {
+	if HdmiPowerLockFile != "" {
+		if err := os.MkdirAll(filepath.Dir(HdmiPowerLockFile), 0755); err != nil {
+			log.Warnf("failed to create lock directory for %s: %s", HdmiPowerLockFile, err)
+			return fn()
+		}
+		f, err := os.OpenFile(HdmiPowerLockFile, os.O_CREATE|os.O_RDWR, 0644)
+		if err != nil {
+			log.Warnf("failed to open HDMI lock %s: %s", HdmiPowerLockFile, err)
+			return fn()
+		}
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+			_ = f.Close()
+			log.Warnf("failed to flock HDMI lock %s: %s", HdmiPowerLockFile, err)
+			return fn()
+		}
+		defer func() {
+			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			_ = f.Close()
+		}()
+	}
+	return fn()
+}
+
 func InitHdmiPassthrough() {
 	passthroughMu.Lock()
 	defer passthroughMu.Unlock()
@@ -185,39 +219,42 @@ func InitHdmiPassthrough() {
 		return
 	}
 
-	content, err := os.ReadFile(HdmiPassthroughConfigFile)
-	if err == nil {
-		val := strings.TrimSpace(string(content))
-		desired := val == "on" || val == "1"
+	_ = withHdmiLock(func() error {
+		content, err := os.ReadFile(HdmiPassthroughConfigFile)
+		if err == nil {
+			val := strings.TrimSpace(string(content))
+			desired := val == "on" || val == "1"
 
-		current, err := isHdmiEnabled(LT6911LoopoutPower)
-		if err == nil && current == desired {
-			log.Infof("HDMI passthrough already matches configured state (%t), skipping hardware re-init", desired)
-			return
+			current, err := isHdmiEnabled(LT6911LoopoutPower)
+			if err == nil && current == desired {
+				log.Infof("HDMI passthrough already matches configured state (%t), skipping hardware re-init", desired)
+				return nil
+			}
+
+			if desired {
+				log.Infof("restoring HDMI passthrough: enabled")
+				if err := enableHdmiPassthrough(); err != nil {
+					log.Errorf("failed to enable HDMI passthrough: %s", err)
+				}
+			} else {
+				log.Infof("restoring HDMI passthrough: disabled")
+				if err := disableHdmiPassthrough(); err != nil {
+					log.Errorf("failed to disable HDMI passthrough: %s", err)
+				}
+			}
+			return nil
 		}
 
-		if desired {
-			log.Infof("restoring HDMI passthrough: enabled")
+		// No config file yet. Check current hardware state
+		if enabled, err := isHdmiEnabled(LT6911LoopoutPower); err == nil && enabled {
+			log.Infof("initializing default HDMI passthrough: enabled")
 			if err := enableHdmiPassthrough(); err != nil {
-				log.Errorf("failed to enable HDMI passthrough: %s", err)
+				log.Errorf("failed to initialize HDMI passthrough: %s", err)
 			}
-		} else {
-			log.Infof("restoring HDMI passthrough: disabled")
-			if err := disableHdmiPassthrough(); err != nil {
-				log.Errorf("failed to disable HDMI passthrough: %s", err)
-			}
+			_ = saveHdmiPassthroughConfig("on")
 		}
-		return
-	}
-
-	// No config file yet. Check current hardware state
-	if enabled, err := isHdmiEnabled(LT6911LoopoutPower); err == nil && enabled {
-		log.Infof("initializing default HDMI passthrough: enabled")
-		if err := enableHdmiPassthrough(); err != nil {
-			log.Errorf("failed to initialize HDMI passthrough: %s", err)
-		}
-		_ = saveHdmiPassthroughConfig("on")
-	}
+		return nil
+	})
 }
 
 func enableHdmiPassthrough() error {
@@ -235,11 +272,21 @@ func enableHdmiPassthrough() error {
 }
 
 func disableHdmiPassthrough() error {
+	captureOn := true
+	if enabled, err := isHdmiEnabled(LT6911Power); err == nil {
+		captureOn = enabled
+	}
+
 	if err := os.WriteFile(LT6911LoopoutPower, []byte("0"), 0644); err != nil {
 		return err
 	}
 	if err := os.WriteFile(LT6911HdmiPower, []byte("0"), 0644); err != nil {
 		return err
+	}
+	// If capture is currently asleep, keep the splitter powered down (SLEEP_COLD)
+	// instead of raising HPD with an unpowered LT6911 capture chip.
+	if !captureOn {
+		return nil
 	}
 	time.Sleep(100 * time.Millisecond)
 	if err := os.WriteFile(LT6911HdmiPower, []byte("1"), 0644); err != nil {
