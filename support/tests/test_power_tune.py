@@ -120,6 +120,25 @@ class PowerTuneHarness:
             if eth0_qdisc is not None:
                 self.tc_state.write_text(eth0_qdisc)
 
+    def setup_irqs(self, cpu1=True, initial="0-1"):
+        if cpu1:
+            (self.sys / "devices" / "system" / "cpu" / "cpu1").mkdir(parents=True, exist_ok=True)
+        (self.proc / "interrupts").write_text(
+            "           CPU0       CPU1\n"
+            " 28:          0          0     GICv2 103 Level     eth0\n"
+            " 30:     348928          0     GICv2  30 Level     axera_hrtimer\n"
+            " 41:     780780          0     GICv2  88 Level     mmc2\n"
+            " 49:    1525986          0     GICv2  95 Level     axera_dma_per\n"
+            " 52:      57722          0     GICv2  59 Level     ax_venc\n"
+        )
+        for irq_num in ("28", "30", "41", "49", "52"):
+            irq_dir = self.proc / "irq" / irq_num
+            irq_dir.mkdir(parents=True, exist_ok=True)
+            val = initial
+            if irq_num in ("30", "49"):
+                val = "UNTOUCHED"
+            (irq_dir / "smp_affinity_list").write_text(f"{val}\n")
+
     def run(self):
         env = os.environ.copy()
         env.update(
@@ -193,6 +212,28 @@ class TestPowerTune(unittest.TestCase):
                 ],
             )
 
+    def test_applies_irq_affinity(self):
+        with tempfile.TemporaryDirectory() as td:
+            h = PowerTuneHarness(Path(td))
+            h.setup_irqs(cpu1=True, initial="0-1")
+            res = h.run()
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            for irq_num in ("28", "41", "52"):
+                self.assertEqual(
+                    (h.proc / "irq" / irq_num / "smp_affinity_list").read_text().strip(),
+                    "1",
+                    msg=irq_num,
+                )
+            for irq_num in ("30", "49"):
+                self.assertEqual(
+                    (h.proc / "irq" / irq_num / "smp_affinity_list").read_text(),
+                    "UNTOUCHED\n",
+                    msg=irq_num,
+                )
+            self.assertIn("power_tune: irq 41 (mmc2) -> cpu1", res.stdout)
+            self.assertIn("power_tune: irq 28 (eth0) -> cpu1", res.stdout)
+            self.assertIn("power_tune: irq 52 (ax_venc) -> cpu1", res.stdout)
+
     def test_zram_size_clamping(self):
         for mem_kb, want_bytes in ((131072, 65536 * 1024), (2097152, 262144 * 1024)):
             with tempfile.TemporaryDirectory() as td:
@@ -233,6 +274,7 @@ class TestPowerTune(unittest.TestCase):
                 eth0=True,
                 eth0_qdisc="qdisc fq 8001: root refcnt 2 limit 10000p\n",
             )
+            h.setup_irqs(cpu1=True, initial="1 ")
 
             res = h.run()
             self.assertEqual(res.returncode, 0, msg=res.stderr)
@@ -240,6 +282,13 @@ class TestPowerTune(unittest.TestCase):
             for dev in targets:
                 got = (h.sys / "class/devfreq" / dev / "userspace/set_freq").read_text()
                 self.assertEqual(got, "UNTOUCHED", msg=dev)
+            for irq_num in ("28", "41", "52"):
+                got_irq = (h.proc / "irq" / irq_num / "smp_affinity_list").read_text()
+                self.assertEqual(got_irq, "1 \n", msg=irq_num)
+            for irq_num in ("30", "49"):
+                got_irq = (h.proc / "irq" / irq_num / "smp_affinity_list").read_text()
+                self.assertEqual(got_irq, "UNTOUCHED\n", msg=irq_num)
+            self.assertNotIn("power_tune: irq", res.stdout)
 
     def test_preserves_higher_rmem_wmem_and_skips_tc_without_bbr_or_tool(self):
         with tempfile.TemporaryDirectory() as td:
@@ -290,6 +339,16 @@ class TestPowerTune(unittest.TestCase):
             res = h.run()
             self.assertEqual(res.returncode, 0, msg=res.stderr)
             self.assertEqual(h.calls(), [])
+
+    def test_skips_irq_affinity_without_cpu1(self):
+        with tempfile.TemporaryDirectory() as td:
+            h = PowerTuneHarness(Path(td))
+            h.setup_irqs(cpu1=False, initial="0")
+            res = h.run()
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertEqual((h.proc / "irq" / "41" / "smp_affinity_list").read_text().strip(), "0")
+            self.assertEqual((h.proc / "irq" / "28" / "smp_affinity_list").read_text().strip(), "0")
+            self.assertEqual((h.proc / "irq" / "52" / "smp_affinity_list").read_text().strip(), "0")
 
 
 if __name__ == "__main__":

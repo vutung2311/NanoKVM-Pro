@@ -145,6 +145,40 @@ setup_network_tuning() {
     fi
 }
 
+set_irq_affinity_cpu() {
+    local irq_name="$1"
+    local target_cpu="$2"
+    local irq_num=""
+    local affinity_file=""
+    local cur_cpu=""
+
+    [ -r "$PROC_ROOT/interrupts" ] || return 0
+    [ -d "$SYSFS_ROOT/devices/system/cpu/cpu${target_cpu}" ] || return 0
+
+    irq_num=$(awk -v name="$irq_name" '$1 ~ /^[0-9]+:$/ && $NF == name { sub(/:$/, "", $1); print $1; exit }' "$PROC_ROOT/interrupts" 2>/dev/null)
+    [ -n "$irq_num" ] || return 0
+
+    affinity_file="$PROC_ROOT/irq/${irq_num}/smp_affinity_list"
+    [ -w "$affinity_file" ] || return 0
+
+    read -r cur_cpu < "$affinity_file" 2>/dev/null || return 0
+    if [ "$cur_cpu" = "$target_cpu" ]; then
+        return 0
+    fi
+
+    if printf '%s\n' "$target_cpu" > "$affinity_file" 2>/dev/null; then
+        echo "power_tune: irq ${irq_num} (${irq_name}) -> cpu${target_cpu}"
+    fi
+}
+
+setup_irq_affinity() {
+    # Balance Wi-Fi SDIO, Ethernet, and VENC encoder interrupts onto CPU1
+    # while leaving CPU0 for audio timer, LCD SPI/DMA, eMMC, USB, and GPIO TE.
+    set_irq_affinity_cpu mmc2 1
+    set_irq_affinity_cpu eth0 1
+    set_irq_affinity_cpu ax_venc 1
+}
+
 set_devfreq_hz 4403000.vpp 24000000
 set_devfreq_hz 4404000.gdc 24000000
 set_devfreq_hz 4407000.vo 24000000
@@ -154,5 +188,6 @@ set_devfreq_hz 4010000.venc 416000000
 setup_zram
 setup_tcp_bbr
 setup_network_tuning
+setup_irq_affinity
 
 exit 0
