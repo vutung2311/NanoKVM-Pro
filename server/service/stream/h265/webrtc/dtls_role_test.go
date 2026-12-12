@@ -1,6 +1,7 @@
 package webrtc
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -45,11 +46,31 @@ func TestAnswererDTLSServerConnects(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var (
+		connectOnce sync.Once
+		logMu       sync.Mutex
+		testDone    bool
+	)
+	// Register after defer answerer.Close()/offerer.Close() so LIFO order silences
+	// and unregisters the callback before PeerConnection.Close() runs.
+	defer func() {
+		logMu.Lock()
+		testDone = true
+		logMu.Unlock()
+		answerer.OnConnectionStateChange(nil)
+	}()
+
 	connected := make(chan struct{})
 	answerer.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
-		t.Logf("answerer state: %s", s)
+		logMu.Lock()
+		if !testDone {
+			t.Logf("answerer state: %s", s)
+		}
+		logMu.Unlock()
 		if s == webrtc.PeerConnectionStateConnected {
-			close(connected)
+			connectOnce.Do(func() {
+				close(connected)
+			})
 		}
 	})
 

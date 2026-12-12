@@ -2,6 +2,7 @@ package webrtc
 
 import (
 	"NanoKVM-Server/config"
+	"NanoKVM-Server/service/stream"
 	"net/http"
 	"sync"
 	"time"
@@ -78,19 +79,17 @@ func Connect(c *gin.Context) {
 
 	// create client
 	client := NewClient(wsConn, videoConn, audioConn)
-
-	track, err := client.AddTrack()
-	if err != nil {
+	if err := client.AddTrack(); err != nil {
 		log.Errorf("failed to add track: %s", err)
 		return
 	}
 
 	manager := getManager()
-	manager.AddTrack(wsConn, track)
-	defer manager.RemoveTrack(wsConn)
+	manager.AddClient(wsConn, client)
+	defer manager.RemoveClient(wsConn)
 
 	// handle signaling
-	signalingHandler := NewSignalingHandler(client, track)
+	signalingHandler := NewSignalingHandler(client)
 	signalingHandler.RegisterCallbacks()
 
 	// read and wait
@@ -132,13 +131,20 @@ func createICEServers() []webrtc.ICEServer {
 func createMediaEngine() (*webrtc.MediaEngine, error) {
 	mediaEngine := &webrtc.MediaEngine{}
 
+	videoRTCPFeedback := []webrtc.RTCPFeedback{
+		{Type: "goog-remb", Parameter: ""},
+		{Type: "ccm", Parameter: "fir"},
+		{Type: "nack", Parameter: ""},
+		{Type: "nack", Parameter: "pli"},
+	}
+
 	codec := webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{
 			MimeType:     webrtc.MimeTypeH265,
 			ClockRate:    90000,
 			Channels:     0,
 			SDPFmtpLine:  "",
-			RTCPFeedback: nil,
+			RTCPFeedback: videoRTCPFeedback,
 		},
 		PayloadType: 96,
 	}
@@ -148,12 +154,14 @@ func createMediaEngine() (*webrtc.MediaEngine, error) {
 		return nil, err
 	}
 
-	if err := mediaEngine.RegisterHeaderExtension(
-		webrtc.RTPHeaderExtensionCapability{URI: "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"},
-		webrtc.RTPCodecTypeVideo,
-	); err != nil {
-		log.Errorf("failed to register header extension: %s", err)
-		return nil, err
+	for _, uri := range []string{stream.PlayoutDelayExtensionURI, stream.ColorSpaceExtensionURI} {
+		if err := mediaEngine.RegisterHeaderExtension(
+			webrtc.RTPHeaderExtensionCapability{URI: uri},
+			webrtc.RTPCodecTypeVideo,
+		); err != nil {
+			log.Errorf("failed to register header extension: %s", err)
+			return nil, err
+		}
 	}
 
 	return mediaEngine, nil

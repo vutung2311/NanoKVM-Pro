@@ -4,9 +4,13 @@ package common
 
 /*
 	#cgo CFLAGS: -I../include
-	#cgo LDFLAGS: -L../dl_lib -lkvm
+	#cgo LDFLAGS: -L../dl_lib -lkvm -ldl
+	#define _GNU_SOURCE
+	#include <dlfcn.h>
 	#include <pthread.h>
 	#include <signal.h>
+	#include <stdint.h>
+	#include <string.h>
 	#include "kvm_vision.h"
 
 	// libkvm starts its encoder threads (VencTask-0, H26xProcThread,
@@ -67,11 +71,43 @@ package common
 	static int nosig_kvmv_get_fps(void) { return KVMV_NOSIG(kvmv_get_fps()); }
 	static int nosig_kvmv_set_gop(uint8_t gop) { return KVMV_NOSIG(kvmv_set_gop(gop)); }
 	static int nosig_kvmv_hdmi_control(uint8_t en) { return KVMV_NOSIG(kvmv_hdmi_control(en)); }
+
+	static pthread_mutex_t idr_sym_mu = PTHREAD_MUTEX_INITIALIZER;
+	static int (*ax_get_chn_attr_fn)(int32_t, void *);
+	static int (*ax_request_idr_fn)(int32_t, int);
+
+	static int nosig_kvmv_request_idr(int32_t target_type)
+	{
+		pthread_mutex_lock(&idr_sym_mu);
+		if (!ax_get_chn_attr_fn)
+			ax_get_chn_attr_fn = (int (*)(int32_t, void *))dlsym(RTLD_DEFAULT, "AX_VENC_GetChnAttr");
+		if (!ax_request_idr_fn)
+			ax_request_idr_fn = (int (*)(int32_t, int))dlsym(RTLD_DEFAULT, "AX_VENC_RequestIDR");
+		int (*get_attr)(int32_t, void *) = ax_get_chn_attr_fn;
+		int (*req_idr)(int32_t, int) = ax_request_idr_fn;
+		pthread_mutex_unlock(&idr_sym_mu);
+
+		if (!get_attr || !req_idr)
+			return -1;
+
+		for (int chn = 0; chn < 4; chn++) {
+			unsigned char attr[256] __attribute__((aligned(8)));
+			memset(attr, 0, sizeof(attr));
+			if (KVMV_NOSIG(get_attr(chn, attr)) != 0)
+				continue;
+			int32_t en_type = 0;
+			memcpy(&en_type, attr, sizeof(en_type));
+			if (en_type == target_type)
+				return KVMV_NOSIG(req_idr(chn, 1));
+		}
+		return -1;
+	}
 */
 import "C"
 import (
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"NanoKVM-Server/config"
@@ -356,4 +392,31 @@ func (k *KvmVision) ReadH264To(width, height, bitRate uint16, alloc func(n int) 
 // ReadH265To is ReadH265Into with a single copy into alloc's buffer.
 func (k *KvmVision) ReadH265To(width, height, bitRate uint16, alloc func(n int) []byte) (int, int) {
 	return k.readFrameTo(width, height, IMG_H265_TYPE_SPS, bitRate, alloc)
+}
+
+// RequestIDR triggers an instant IDR frame on the active H.264/H.265 VENC channel,
+// rate-limited to at most once every 200 ms.
+func (k *KvmVision) RequestIDR() {
+	var targetType int32
+	switch k.StreamType {
+	case STREAM_TYPE_H264_WEBRTC, STREAM_TYPE_H264_DIRECT:
+		targetType = 96
+	case STREAM_TYPE_H265_WEBRTC, STREAM_TYPE_H265_DIRECT:
+		targetType = 265
+	default:
+		return
+	}
+
+	now := time.Now().UnixNano()
+	prev := k.lastIDR.Load()
+	if now-prev < int64(200*time.Millisecond) {
+		return
+	}
+	if !k.lastIDR.CompareAndSwap(prev, now) {
+		return
+	}
+
+	if rc := int(C.nosig_kvmv_request_idr(C.int32_t(targetType))); rc != 0 {
+		log.Debugf("RequestIDR(type=%d) returned 0x%x", targetType, uint32(rc))
+	}
 }

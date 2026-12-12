@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"NanoKVM-Server/service/stream"
 	"NanoKVM-Server/service/stream/opus"
 	"github.com/gorilla/websocket"
 	"github.com/pion/rtp"
@@ -13,31 +14,31 @@ import (
 )
 
 type WebRTCManager struct {
-	tracks        map[*websocket.Conn]*Track
-	trackSnapshot atomic.Pointer[[]*Track]
-	videoSending  int32
-	audioSending  int32
-	mutex         sync.Mutex
+	clients        map[*websocket.Conn]*Client
+	clientSnapshot atomic.Pointer[[]*Client]
+	videoSending   int32
+	audioSending   int32
+	videoStatus    int32
+	mutex          sync.Mutex
 }
 
 type Client struct {
 	ws    *websocket.Conn
 	video *webrtc.PeerConnection
 	audio *webrtc.PeerConnection
+	track *Track
 	mutex sync.Mutex
 }
 
 type SignalingHandler struct {
 	client *Client
-	track  *Track
 }
 
 type Track struct {
-	playoutDelayExtensionID   uint8
-	playoutDelayExtensionData []byte
-	videoPacketizer           rtp.Packetizer
-	video                     *webrtc.TrackLocalStaticRTP
-	audio                     *webrtc.TrackLocalStaticSample
+	extensions      stream.VideoTrackExtensions
+	videoPacketizer rtp.Packetizer
+	video           *webrtc.TrackLocalStaticRTP
+	audio           *webrtc.TrackLocalStaticSample
 }
 
 type AudioInputPlayer struct {

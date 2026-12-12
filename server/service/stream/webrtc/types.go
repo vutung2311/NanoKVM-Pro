@@ -4,6 +4,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"NanoKVM-Server/service/stream"
+
 	"github.com/gorilla/websocket"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
@@ -31,11 +33,10 @@ type SignalingHandler struct {
 }
 
 type Track struct {
-	playoutDelayExtensionID   uint8
-	playoutDelayExtensionData []byte
-	videoPacketizer           rtp.Packetizer
-	video                     *webrtc.TrackLocalStaticRTP
-	audio                     *webrtc.TrackLocalStaticSample
+	extensions      stream.VideoTrackExtensions
+	videoPacketizer rtp.Packetizer
+	video           *webrtc.TrackLocalStaticRTP
+	audio           *webrtc.TrackLocalStaticSample
 }
 
 type Message struct {

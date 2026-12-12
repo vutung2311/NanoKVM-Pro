@@ -1,6 +1,8 @@
 package webrtc
 
 import (
+	"NanoKVM-Server/common"
+	"NanoKVM-Server/service/stream"
 	"encoding/json"
 	"errors"
 
@@ -56,7 +58,7 @@ func (c *Client) ReadMessage() (*Message, error) {
 	return &message, nil
 }
 
-func (c *Client) AddTrack() (*Track, error) {
+func (c *Client) AddTrack() error {
 	// video track
 	videoTrack, err := webrtc.NewTrackLocalStaticRTP(
 		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH265},
@@ -65,7 +67,7 @@ func (c *Client) AddTrack() (*Track, error) {
 	)
 	if err != nil {
 		log.Errorf("failed to create video track: %s", err)
-		return nil, err
+		return err
 	}
 
 	videoPacketizer := rtp.NewPacketizer(
@@ -79,15 +81,15 @@ func (c *Client) AddTrack() (*Track, error) {
 	if videoPacketizer == nil {
 		err := errors.New("failed to create rtp packetizer")
 		log.Error(err)
-		return nil, err
+		return err
 	}
 
 	videoSender, err := c.video.AddTrack(videoTrack)
 	if err != nil {
 		log.Errorf("failed to add video track: %s", err)
-		return nil, err
+		return err
 	}
-	go startRTCPReader(videoSender)
+	go stream.StartRTCPReader(videoSender, common.GetKvmVision().RequestIDR)
 
 	// audio track
 	audioTrack, err := webrtc.NewTrackLocalStaticSample(
@@ -97,29 +99,26 @@ func (c *Client) AddTrack() (*Track, error) {
 	)
 	if err != nil {
 		log.Errorf("failed to create audio track: %s", err)
-		return nil, err
+		return err
 	}
 
 	audioSender, err := c.audio.AddTrack(audioTrack)
 	if err != nil {
 		log.Errorf("failed to add audio track: %s", err)
-		return nil, err
+		return err
 	}
-	go startRTCPReader(audioSender)
+	go stream.StartRTCPReader(audioSender, nil)
 
-	return &Track{
+	track := &Track{
 		videoPacketizer: videoPacketizer,
 		video:           videoTrack,
 		audio:           audioTrack,
-	}, nil
-}
-
-func startRTCPReader(sender *webrtc.RTPSender) {
-	rtcpBuf := make([]byte, 1500)
-	for {
-		if _, _, err := sender.Read(rtcpBuf); err != nil {
-			log.Debugf("RTCP reader error: %v", err)
-			return
-		}
 	}
+	track.updateExtension()
+
+	c.mutex.Lock()
+	c.track = track
+	c.mutex.Unlock()
+
+	return nil
 }
