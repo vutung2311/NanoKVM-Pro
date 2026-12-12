@@ -72,35 +72,108 @@ package common
 	static int nosig_kvmv_set_gop(uint8_t gop) { return KVMV_NOSIG(kvmv_set_gop(gop)); }
 	static int nosig_kvmv_hdmi_control(uint8_t en) { return KVMV_NOSIG(kvmv_hdmi_control(en)); }
 
-	static pthread_mutex_t idr_sym_mu = PTHREAD_MUTEX_INITIALIZER;
-	static int (*ax_get_chn_attr_fn)(int32_t, void *);
-	static int (*ax_request_idr_fn)(int32_t, int);
+	static pthread_mutex_t venc_sym_mu = PTHREAD_MUTEX_INITIALIZER;
+	struct venc_syms_t {
+		int (*get_attr)(int32_t, void *);
+		int (*req_idr)(int32_t, int);
+		int (*set_res)(int, int, int);
+		int (*enable_stream)(int);
+		int (*set_fps)(void *, int, uint32_t, uint32_t);
+	};
+	static struct venc_syms_t cached_venc_syms;
+
+	static void resolve_venc_syms(struct venc_syms_t *out)
+	{
+		pthread_mutex_lock(&venc_sym_mu);
+		if (!cached_venc_syms.get_attr)
+			cached_venc_syms.get_attr = (int (*)(int32_t, void *))dlsym(RTLD_DEFAULT, "AX_VENC_GetChnAttr");
+		if (!cached_venc_syms.req_idr)
+			cached_venc_syms.req_idr = (int (*)(int32_t, int))dlsym(RTLD_DEFAULT, "AX_VENC_RequestIDR");
+		if (!cached_venc_syms.set_res)
+			cached_venc_syms.set_res = (int (*)(int, int, int))dlsym(RTLD_DEFAULT, "us_ax_set_resolution");
+		if (!cached_venc_syms.enable_stream)
+			cached_venc_syms.enable_stream = (int (*)(int))dlsym(RTLD_DEFAULT, "us_ax_enable_stream");
+		if (!cached_venc_syms.set_fps)
+			cached_venc_syms.set_fps = (int (*)(void *, int, uint32_t, uint32_t))dlsym(RTLD_DEFAULT, "us_ax_set_fps");
+		*out = cached_venc_syms;
+		pthread_mutex_unlock(&venc_sym_mu);
+	}
 
 	static int nosig_kvmv_request_idr(int32_t target_type)
 	{
-		pthread_mutex_lock(&idr_sym_mu);
-		if (!ax_get_chn_attr_fn)
-			ax_get_chn_attr_fn = (int (*)(int32_t, void *))dlsym(RTLD_DEFAULT, "AX_VENC_GetChnAttr");
-		if (!ax_request_idr_fn)
-			ax_request_idr_fn = (int (*)(int32_t, int))dlsym(RTLD_DEFAULT, "AX_VENC_RequestIDR");
-		int (*get_attr)(int32_t, void *) = ax_get_chn_attr_fn;
-		int (*req_idr)(int32_t, int) = ax_request_idr_fn;
-		pthread_mutex_unlock(&idr_sym_mu);
+		struct venc_syms_t syms;
+		resolve_venc_syms(&syms);
 
-		if (!get_attr || !req_idr)
+		if (!syms.get_attr || !syms.req_idr)
 			return -1;
 
 		for (int chn = 0; chn < 4; chn++) {
 			unsigned char attr[256] __attribute__((aligned(8)));
 			memset(attr, 0, sizeof(attr));
-			if (KVMV_NOSIG(get_attr(chn, attr)) != 0)
+			if (KVMV_NOSIG(syms.get_attr(chn, attr)) != 0)
 				continue;
 			int32_t en_type = 0;
 			memcpy(&en_type, attr, sizeof(en_type));
 			if (en_type == target_type)
-				return KVMV_NOSIG(req_idr(chn, 1));
+				return KVMV_NOSIG(syms.req_idr(chn, 1));
 		}
 		return -1;
+	}
+
+	// Returns 1 if any VENC channel needed and received a resolution re-sync, 0 otherwise.
+	static int nosig_kvmv_sync_venc_resolution(uint32_t w, uint32_t h,
+		uint32_t src_fps, uint32_t dst_fps, int32_t active_type)
+	{
+		struct venc_syms_t syms;
+		resolve_venc_syms(&syms);
+
+		if (!syms.get_attr || !syms.set_res || w == 0 || h == 0)
+			return 0;
+
+		int created[4] = {0, 0, 0, 0};
+		int fits[4] = {0, 0, 0, 0};
+		int active_chn = -1;
+		int need_sync = 0;
+
+		for (int chn = 0; chn < 4; chn++) {
+			unsigned char attr[256] __attribute__((aligned(8)));
+			memset(attr, 0, sizeof(attr));
+			if (KVMV_NOSIG(syms.get_attr(chn, attr)) != 0)
+				continue;
+
+			int32_t en_type = 0;
+			uint32_t max_w = 0, max_h = 0, pic_w = 0, pic_h = 0;
+			memcpy(&en_type, attr + 0, sizeof(en_type));
+			memcpy(&max_w, attr + 4, sizeof(max_w));
+			memcpy(&max_h, attr + 8, sizeof(max_h));
+			memcpy(&pic_w, attr + 32, sizeof(pic_w));
+			memcpy(&pic_h, attr + 36, sizeof(pic_h));
+
+			created[chn] = 1;
+			fits[chn] = (max_w == 0 || w <= max_w) && (max_h == 0 || h <= max_h);
+			if (active_type != 0 &&
+			    (en_type == active_type ||
+			     (active_type == 1002 && (en_type == 26 || en_type == 1002))))
+				active_chn = chn;
+			if (fits[chn] && (pic_w != w || pic_h != h))
+				need_sync = 1;
+		}
+
+		if (!need_sync)
+			return 0;
+
+		for (int chn = 0; chn < 4; chn++) {
+			if (!created[chn] || !fits[chn])
+				continue;
+			KVMV_NOSIG(syms.set_res(chn, (int)w, (int)h));
+			if (syms.set_fps && src_fps > 0)
+				KVMV_NOSIG(syms.set_fps(NULL, chn, src_fps, dst_fps));
+		}
+
+		if (syms.enable_stream && active_chn >= 0)
+			KVMV_NOSIG(syms.enable_stream(active_chn));
+
+		return 1;
 	}
 */
 import "C"
@@ -162,22 +235,77 @@ func (k *KvmVision) SetRateControl(mode uint8) int {
 	return result
 }
 
-func (k *KvmVision) ReadMjpegInto(width uint16, height uint16, quality uint16, outBuf *[]byte) (data []byte, result int) {
+func (k *KvmVision) ensureEncoderReadyBeforeFirstRead() {
+	k.encoderInitOnce.Do(func() {
+		if w, h, _, woke := waitForHDMIWakeBeforeInit(
+			defaultLT6911ProcDir,
+			defaultSleepSockPath,
+			hdmiWakeTimeout,
+			hdmiWakePollInterval,
+		); woke && w > 0 && h > 0 {
+			GetScreen().RefreshNow()
+		}
+	})
+}
+
+func (k *KvmVision) maybeSyncVencResolution(imgType uint8) {
+	now := time.Now().UnixNano()
+	prev := k.lastResSync.Load()
+	if now-prev < int64(time.Second) {
+		return
+	}
+	if !k.lastResSync.CompareAndSwap(prev, now) {
+		return
+	}
+
+	w, h, fps, ok := readLiveCaptureMode(defaultLT6911ProcDir)
+	if !ok {
+		return
+	}
+	activeType := codecForImageType(imgType)
+
+	k.syncMu.Lock()
+	dstFps := uint32(GetScreen().Snapshot().FPS)
+	synced := C.nosig_kvmv_sync_venc_resolution(
+		C.uint32_t(w),
+		C.uint32_t(h),
+		C.uint32_t(fps),
+		C.uint32_t(dstFps),
+		C.int32_t(activeType),
+	)
+	k.syncMu.Unlock()
+
+	if synced == 1 {
+		log.Infof("re-synced VENC channels to live HDMI mode %dx%d@%dfps", w, h, fps)
+		GetScreen().RefreshNow()
+	}
+}
+
+func (k *KvmVision) readImg(width, height uint16, imgType uint8, param uint16) (*C.uint8_t, C.uint32_t, int) {
+	k.ensureEncoderReadyBeforeFirstRead()
+
 	var (
 		kvmData  *C.uint8_t
 		dataSize C.uint32_t
 	)
-
-	result = int(C.nosig_kvmv_read_img(
+	result := int(C.nosig_kvmv_read_img(
 		C.uint16_t(width),
 		C.uint16_t(height),
-		C.uint8_t(IMG_MJPEG_TYPE),
-		C.uint16_t(quality),
+		C.uint8_t(imgType),
+		C.uint16_t(param),
 		&kvmData,
 		&dataSize,
 	))
 	if result < 0 {
-		log.Errorf("failed to read MJPEG: %v", result)
+		k.maybeSyncVencResolution(imgType)
+	}
+	return kvmData, dataSize, result
+}
+
+func (k *KvmVision) readImgInto(width, height uint16, imgType uint8, param uint16, label string, outBuf *[]byte) ([]byte, int) {
+	kvmData, dataSize, result := k.readImg(width, height, imgType, param)
+	if result < 0 {
+		log.Errorf("failed to read %s: %d", label, result)
 		return nil, result
 	}
 	if kvmData == nil || dataSize == 0 {
@@ -195,6 +323,10 @@ func (k *KvmVision) ReadMjpegInto(width uint16, height uint16, quality uint16, o
 	}
 
 	return C.GoBytes(unsafe.Pointer(kvmData), C.int(dataSize)), result
+}
+
+func (k *KvmVision) ReadMjpegInto(width uint16, height uint16, quality uint16, outBuf *[]byte) (data []byte, result int) {
+	return k.readImgInto(width, height, IMG_MJPEG_TYPE, quality, "MJPEG", outBuf)
 }
 
 func (k *KvmVision) ReadMjpeg(width uint16, height uint16, quality uint16) (data []byte, result int) {
@@ -202,38 +334,7 @@ func (k *KvmVision) ReadMjpeg(width uint16, height uint16, quality uint16) (data
 }
 
 func (k *KvmVision) ReadH264Into(width uint16, height uint16, bitRate uint16, outBuf *[]byte) (data []byte, result int) {
-	var (
-		kvmData  *C.uint8_t
-		dataSize C.uint32_t
-	)
-
-	result = int(C.nosig_kvmv_read_img(
-		C.uint16_t(width),
-		C.uint16_t(height),
-		C.uint8_t(IMG_H264_TYPE_SPS),
-		C.uint16_t(bitRate),
-		&kvmData,
-		&dataSize,
-	))
-	if result < 0 {
-		log.Errorf("failed to read H.264: %d", result)
-		return nil, result
-	}
-	if kvmData == nil || dataSize == 0 {
-		return nil, result
-	}
-
-	n := int(dataSize)
-	if outBuf != nil {
-		if cap(*outBuf) < n {
-			*outBuf = make([]byte, n)
-		}
-		*outBuf = (*outBuf)[:n]
-		copy(*outBuf, unsafe.Slice((*byte)(unsafe.Pointer(kvmData)), n))
-		return *outBuf, result
-	}
-
-	return C.GoBytes(unsafe.Pointer(kvmData), C.int(dataSize)), result
+	return k.readImgInto(width, height, IMG_H264_TYPE_SPS, bitRate, "H.264", outBuf)
 }
 
 func (k *KvmVision) ReadH264(width uint16, height uint16, bitRate uint16) (data []byte, result int) {
@@ -241,38 +342,7 @@ func (k *KvmVision) ReadH264(width uint16, height uint16, bitRate uint16) (data 
 }
 
 func (k *KvmVision) ReadH265Into(width uint16, height uint16, bitRate uint16, outBuf *[]byte) (data []byte, result int) {
-	var (
-		kvmData  *C.uint8_t
-		dataSize C.uint32_t
-	)
-
-	result = int(C.nosig_kvmv_read_img(
-		C.uint16_t(width),
-		C.uint16_t(height),
-		C.uint8_t(IMG_H265_TYPE_SPS),
-		C.uint16_t(bitRate),
-		&kvmData,
-		&dataSize,
-	))
-	if result < 0 {
-		log.Errorf("failed to read H.265: %d", result)
-		return nil, result
-	}
-	if kvmData == nil || dataSize == 0 {
-		return nil, result
-	}
-
-	n := int(dataSize)
-	if outBuf != nil {
-		if cap(*outBuf) < n {
-			*outBuf = make([]byte, n)
-		}
-		*outBuf = (*outBuf)[:n]
-		copy(*outBuf, unsafe.Slice((*byte)(unsafe.Pointer(kvmData)), n))
-		return *outBuf, result
-	}
-
-	return C.GoBytes(unsafe.Pointer(kvmData), C.int(dataSize)), result
+	return k.readImgInto(width, height, IMG_H265_TYPE_SPS, bitRate, "H.265", outBuf)
 }
 
 func (k *KvmVision) ReadH265(width uint16, height uint16, bitRate uint16) (data []byte, result int) {
@@ -352,19 +422,7 @@ func (k *KvmVision) Close() {
 // single copy. alloc is not called when there is no frame. It returns the
 // frame size and the library's result code.
 func (k *KvmVision) readFrameTo(width, height uint16, imgType uint8, param uint16, alloc func(n int) []byte) (n int, result int) {
-	var (
-		kvmData  *C.uint8_t
-		dataSize C.uint32_t
-	)
-
-	result = int(C.nosig_kvmv_read_img(
-		C.uint16_t(width),
-		C.uint16_t(height),
-		C.uint8_t(imgType),
-		C.uint16_t(param),
-		&kvmData,
-		&dataSize,
-	))
+	kvmData, dataSize, result := k.readImg(width, height, imgType, param)
 	if result < 0 {
 		log.Errorf("failed to read frame (type %d): %d", imgType, result)
 		return 0, result

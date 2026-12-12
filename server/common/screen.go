@@ -23,7 +23,9 @@ type Screen struct {
 
 	RealFPS int
 
-	lastCheck time.Time
+	widthPath  string
+	heightPath string
+	lastCheck  time.Time
 }
 
 const (
@@ -109,22 +111,25 @@ func (s *Screen) Update(fn func(s *Screen)) {
 	fn(s)
 }
 
-// Check refreshes the resolution (at most every 5 s), clamps invalid values
-// and returns a snapshot to use for one frame read.
-func (s *Screen) Check() ScreenParams {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-
-	if time.Since(s.lastCheck) >= 5*time.Second {
-		w := readSize(WidthPath)
-		h := readSize(HeightPath)
-		if (w > 0 && h > 0) || (s.Width == 0 && s.Height == 0) {
-			s.Width = w
-			s.Height = h
-		}
-		s.lastCheck = time.Now()
+func (s *Screen) refreshSizeLocked() {
+	wPath := s.widthPath
+	if wPath == "" {
+		wPath = WidthPath
 	}
+	hPath := s.heightPath
+	if hPath == "" {
+		hPath = HeightPath
+	}
+	w := readSize(wPath)
+	h := readSize(hPath)
+	if (w > 0 && h > 0) || (s.Width == 0 && s.Height == 0) {
+		s.Width = w
+		s.Height = h
+	}
+	s.lastCheck = time.Now()
+}
 
+func (s *Screen) clampLocked() {
 	if s.FPS < 0 || s.FPS > 120 {
 		s.FPS = 0
 	}
@@ -144,6 +149,33 @@ func (s *Screen) Check() ScreenParams {
 	if s.Quality < 1 || s.Quality > 100 {
 		s.Quality = 80
 	}
+}
+
+// RefreshNow immediately re-reads the LT6911 dimensions and returns a clamped
+// parameter snapshot.
+func (s *Screen) RefreshNow() ScreenParams {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.refreshSizeLocked()
+	s.clampLocked()
+	return s.paramsLocked()
+}
+
+// Check refreshes the resolution (every 5 s, or 500 ms while still 0x0), clamps
+// invalid values, and returns a snapshot to use for one frame read.
+func (s *Screen) Check() ScreenParams {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	refreshInterval := 5 * time.Second
+	if s.Width == 0 || s.Height == 0 {
+		refreshInterval = 500 * time.Millisecond
+	}
+	if time.Since(s.lastCheck) >= refreshInterval {
+		s.refreshSizeLocked()
+	}
+
+	s.clampLocked()
 	return s.paramsLocked()
 }
 
