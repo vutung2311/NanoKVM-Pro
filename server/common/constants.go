@@ -6,11 +6,11 @@ import (
 )
 
 type KvmVision struct {
-	StreamType      uint8
-	lastIDR         atomic.Int64
-	lastResSync     atomic.Int64
-	encoderInitOnce sync.Once
-	syncMu          sync.Mutex
+	StreamType  uint8
+	lastIDR     atomic.Int64
+	lastResSync atomic.Int64
+	wakeGuard   hdmiWakeGuard
+	syncMu      sync.Mutex
 }
 
 const (

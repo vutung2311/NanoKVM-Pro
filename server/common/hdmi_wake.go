@@ -6,17 +6,21 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	log "github.com/sirupsen/logrus"
 )
 
 const (
-	defaultLT6911ProcDir = "/proc/lt6911_info"
-	defaultSleepSockPath = "/run/kvm/kvm_sleep_sock"
-	sleepMsgVencActive   = byte(1)
-	hdmiWakePollInterval = 100 * time.Millisecond
-	hdmiWakeTimeout      = 6 * time.Second
+	defaultLT6911ProcDir    = "/proc/lt6911_info"
+	defaultSleepSockPath    = "/run/kvm/kvm_sleep_sock"
+	sleepMsgVencActive      = byte(1)
+	hdmiWakePollInterval    = 100 * time.Millisecond
+	hdmiWakeTimeout         = 6 * time.Second
+	hdmiWakeRecheckInterval = 2 * time.Second
+	hdmiWakeTimeoutCooldown = 10 * time.Second
 )
 
 func readProcTrimmed(path string) (string, error) {
@@ -129,6 +133,133 @@ func waitForHDMIWakeBeforeInit(procDir, sockPath string, timeout, pollInterval t
 
 	log.Warnf("timed out after %v waiting for HDMI capture wake; proceeding with encoder init", timeout)
 	return 0, 0, 0, false
+}
+
+// hdmiWakeGuard ensures LT6911 is woken via kvm-sleep before libkvm initializes
+// or re-initializes Axera VENC after an idle sleep, while keeping the active
+// 60 fps read path lock-free and syscall-free.
+type hdmiWakeGuard struct {
+	procDir         string
+	sockPath        string
+	wakeTimeout     time.Duration
+	pollInterval    time.Duration
+	recheckInterval time.Duration
+	timeoutCooldown time.Duration
+	nowFn           func() time.Time
+
+	mu                    sync.Mutex
+	lastFrameUnixNs       atomic.Int64
+	lastCheckUnixNs       atomic.Int64
+	lastWakeTimeoutUnixNs atomic.Int64
+}
+
+func (g *hdmiWakeGuard) getProcDir() string {
+	if g.procDir != "" {
+		return g.procDir
+	}
+	return defaultLT6911ProcDir
+}
+
+func (g *hdmiWakeGuard) getSockPath() string {
+	if g.sockPath != "" {
+		return g.sockPath
+	}
+	return defaultSleepSockPath
+}
+
+func (g *hdmiWakeGuard) getWakeTimeout() time.Duration {
+	if g.wakeTimeout > 0 {
+		return g.wakeTimeout
+	}
+	return hdmiWakeTimeout
+}
+
+func (g *hdmiWakeGuard) getPollInterval() time.Duration {
+	if g.pollInterval > 0 {
+		return g.pollInterval
+	}
+	return hdmiWakePollInterval
+}
+
+func (g *hdmiWakeGuard) getRecheckInterval() time.Duration {
+	if g.recheckInterval > 0 {
+		return g.recheckInterval
+	}
+	return hdmiWakeRecheckInterval
+}
+
+func (g *hdmiWakeGuard) getTimeoutCooldown() time.Duration {
+	if g.timeoutCooldown > 0 {
+		return g.timeoutCooldown
+	}
+	return hdmiWakeTimeoutCooldown
+}
+
+func (g *hdmiWakeGuard) now() time.Time {
+	if g.nowFn != nil {
+		return g.nowFn()
+	}
+	return time.Now()
+}
+
+func (g *hdmiWakeGuard) recentlyChecked(nowNs int64) bool {
+	recheckNs := int64(g.getRecheckInterval())
+	if last := g.lastFrameUnixNs.Load(); last != 0 && nowNs-last < recheckNs {
+		return true
+	}
+	if last := g.lastCheckUnixNs.Load(); last != 0 && nowNs-last < recheckNs {
+		return true
+	}
+	return false
+}
+
+// NoteFrameSuccess marks the capture pipeline active so steady-state frame reads
+// skip procfs checks on the hot path.
+func (g *hdmiWakeGuard) NoteFrameSuccess() {
+	g.lastFrameUnixNs.Store(g.now().UnixNano())
+}
+
+// EnsureAwake checks whether LT6911 needs waking once frames have been idle or
+// stopped, serializing concurrent callers so only one wake is issued.
+func (g *hdmiWakeGuard) EnsureAwake() (w, h, fps uint16, woke bool) {
+	nowNs := g.now().UnixNano()
+	if g.recentlyChecked(nowNs) {
+		return 0, 0, 0, false
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	nowNs = g.now().UnixNano()
+	if g.recentlyChecked(nowNs) {
+		return 0, 0, 0, false
+	}
+
+	asleep, _, _ := isLT6911Asleep(g.getProcDir())
+	if !asleep {
+		g.lastCheckUnixNs.Store(nowNs)
+		return 0, 0, 0, false
+	}
+
+	if lastTO := g.lastWakeTimeoutUnixNs.Load(); lastTO != 0 && nowNs-lastTO < int64(g.getTimeoutCooldown()) {
+		g.lastCheckUnixNs.Store(nowNs)
+		return 0, 0, 0, false
+	}
+
+	w, h, fps, woke = waitForHDMIWakeBeforeInit(
+		g.getProcDir(),
+		g.getSockPath(),
+		g.getWakeTimeout(),
+		g.getPollInterval(),
+	)
+	doneNs := g.now().UnixNano()
+	g.lastCheckUnixNs.Store(doneNs)
+	if woke {
+		g.lastWakeTimeoutUnixNs.Store(0)
+	} else {
+		g.lastWakeTimeoutUnixNs.Store(doneNs)
+	}
+	return w, h, fps, woke
 }
 
 func codecForImageType(imgType uint8) int32 {

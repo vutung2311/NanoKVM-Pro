@@ -235,17 +235,12 @@ func (k *KvmVision) SetRateControl(mode uint8) int {
 	return result
 }
 
-func (k *KvmVision) ensureEncoderReadyBeforeFirstRead() {
-	k.encoderInitOnce.Do(func() {
-		if w, h, _, woke := waitForHDMIWakeBeforeInit(
-			defaultLT6911ProcDir,
-			defaultSleepSockPath,
-			hdmiWakeTimeout,
-			hdmiWakePollInterval,
-		); woke && w > 0 && h > 0 {
-			GetScreen().RefreshNow()
-		}
-	})
+func (k *KvmVision) ensureCaptureAwakeBeforeRead() (w, h uint16, woke bool) {
+	w, h, _, woke = k.wakeGuard.EnsureAwake()
+	if woke && w > 0 && h > 0 {
+		GetScreen().RefreshNow()
+	}
+	return w, h, woke
 }
 
 func (k *KvmVision) maybeSyncVencResolution(imgType uint8) {
@@ -282,7 +277,9 @@ func (k *KvmVision) maybeSyncVencResolution(imgType uint8) {
 }
 
 func (k *KvmVision) readImg(width, height uint16, imgType uint8, param uint16) (*C.uint8_t, C.uint32_t, int) {
-	k.ensureEncoderReadyBeforeFirstRead()
+	if w, h, woke := k.ensureCaptureAwakeBeforeRead(); woke && w > 0 && h > 0 {
+		width, height = w, h
+	}
 
 	var (
 		kvmData  *C.uint8_t
@@ -296,7 +293,9 @@ func (k *KvmVision) readImg(width, height uint16, imgType uint8, param uint16) (
 		&kvmData,
 		&dataSize,
 	))
-	if result < 0 {
+	if result >= 0 {
+		k.wakeGuard.NoteFrameSuccess()
+	} else {
 		k.maybeSyncVencResolution(imgType)
 	}
 	return kvmData, dataSize, result
