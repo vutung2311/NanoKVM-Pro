@@ -189,7 +189,7 @@ rm -rf /etc/kvmadmin || true
 rm -rf /kvmadmin || true
 rm -f /etc/systemd/system/kvmadmin.service || true
 
-rm -f /boot/eth.nodhcp || true
+rm -f /boot/eth.nodhcp /boot/wifi.nodhcp || true
 
 systemctl daemon-reload
 

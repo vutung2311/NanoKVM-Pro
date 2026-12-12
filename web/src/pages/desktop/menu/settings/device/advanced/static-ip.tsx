@@ -59,7 +59,7 @@ export const StaticIp = () => {
       return;
     }
 
-    if (!validContent()) {
+    if (isEnabled && !validContent()) {
       return;
     }
 
@@ -88,9 +88,25 @@ export const StaticIp = () => {
       }, 10 * 1000);
     } catch (err) {
       console.log(err);
-      setIsEnabled(false);
+      setIsLoading(false);
+      setResult({ type: 'failed', message: t('settings.device.staticIp.failed') });
       return;
     }
+  }
+
+  function isValidIPv4(ip: string): boolean {
+    const octets = ip.split('.');
+    if (octets.length !== 4) return false;
+    const nums: number[] = [];
+    for (const part of octets) {
+      if (!/^(0|[1-9]\d{0,2})$/.test(part)) return false;
+      const n = Number(part);
+      if (n < 0 || n > 255) return false;
+      nums.push(n);
+    }
+    if (nums[0] === 0 && nums[1] === 0 && nums[2] === 0 && nums[3] === 0) return false;
+    if (nums[0] === 127) return false;
+    return true;
   }
 
   function validContent() {
@@ -100,22 +116,53 @@ export const StaticIp = () => {
     }
 
     const lines = content.split(/\r?\n/);
+    let validEntries = 0;
 
     for (const line of lines) {
-      const trimmedLine = line.trim();
-
-      if (trimmedLine === '' || trimmedLine.startsWith('#')) {
+      const stripped = line.replace(/#.*$/, '').trim();
+      if (stripped === '') {
         continue;
       }
 
-      const parts = trimmedLine.split(' ');
-      const ipConfig = parts[0];
-
-      const ipCidrRegex = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\/\d{1,2}$/;
-      if (!ipCidrRegex.test(ipConfig)) {
+      const parts = stripped.split(/\s+/);
+      const cidrParts = parts[0].split('/');
+      if (cidrParts.length !== 2) {
         setResult({ type: 'failed', message: t('settings.device.staticIp.notValid') });
         return false;
       }
+
+      const [ipAddr, prefixStr] = cidrParts;
+      if (!isValidIPv4(ipAddr) || !/^\d{1,2}$/.test(prefixStr)) {
+        setResult({ type: 'failed', message: t('settings.device.staticIp.notValid') });
+        return false;
+      }
+
+      const prefix = Number(prefixStr);
+      if (prefix < 1 || prefix > 32) {
+        setResult({ type: 'failed', message: t('settings.device.staticIp.notValid') });
+        return false;
+      }
+
+      if (parts.length < 2) {
+        if (prefix > 30) {
+          setResult({ type: 'failed', message: t('settings.device.staticIp.notValid') });
+          return false;
+        }
+      } else {
+        for (const addr of parts.slice(1)) {
+          if (!isValidIPv4(addr)) {
+            setResult({ type: 'failed', message: t('settings.device.staticIp.notValid') });
+            return false;
+          }
+        }
+      }
+
+      validEntries++;
+    }
+
+    if (validEntries === 0) {
+      setResult({ type: 'failed', message: t('settings.device.staticIp.notValid') });
+      return false;
     }
 
     return true;
