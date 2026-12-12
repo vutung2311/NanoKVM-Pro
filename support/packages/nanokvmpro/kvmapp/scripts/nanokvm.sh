@@ -2,6 +2,8 @@
 
 readonly APP_ROOT="/dev/shm/kvmapp"
 readonly SCRIPTS_ROOT="${APP_ROOT}/scripts"
+# Sets accurate SPS VUI range/colorimetry on H.264/H.265 VENC channels.
+readonly VENC_VUI_SHIM="${APP_ROOT}/lib/libvenc_vui.so"
 readonly LOG_DIR="/var/log/nanokvm"
 readonly LOG_FILE="${LOG_DIR}/nanokvmd.log"
 readonly TARGETS=(
@@ -116,7 +118,11 @@ while true; do
         exe_name=$(basename $(echo $target | awk '{print $1}'))
         if ! pgrep -x "$exe_name" >/dev/null; then
             echo "$(date) - Restart: $target" >>"$LOG_FILE"
-            (cd "${APP_ROOT}/server" && $target >>"$LOG_DIR/${exe_name}.log" 2>&1) &
+            if [ -f "$VENC_VUI_SHIM" ]; then
+                (cd "${APP_ROOT}/server" && LD_PRELOAD="$VENC_VUI_SHIM" $target >>"$LOG_DIR/${exe_name}.log" 2>&1) &
+            else
+                (cd "${APP_ROOT}/server" && $target >>"$LOG_DIR/${exe_name}.log" 2>&1) &
+            fi
             pid=$!
             CHILD_PIDS["$exe_name"]=$pid
             echo "$(date) - Started $exe_name (PID:$pid)" >>"$LOG_FILE"

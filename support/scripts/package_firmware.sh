@@ -135,9 +135,22 @@ with zipfile.ZipFile('${BASE_AXP}') as z:
     fi
     install -D -m 644 "${preview_shim}" "${stage_dir}/overlay/kvmcomm/lib/libpreview_on_demand.so"
 
-    # Stage KVMComm scripts directly from package source tree
+    # H.264/H.265 SPS VUI color-range/matrix shim preloaded into NanoKVM-Server.
+    local venc_vui_shim="${SUPPORT_DIR}/packages/nanokvmpro/kvmapp/lib/libvenc_vui.so"
+    if [[ ! -f "${venc_vui_shim}" ]]; then
+        echo -e "${RED}[✗] ${venc_vui_shim} missing; run 'make deb' first.${RESET}" >&2
+        rm -rf "${stage_dir}"
+        exit 1
+    fi
+    install -D -m 644 "${venc_vui_shim}" "${stage_dir}/overlay/kvmapp/lib/libvenc_vui.so"
+
+    # Stage KVMComm scripts & EDIDs directly from package source tree
     if [[ -d "${SUPPORT_DIR}/packages/kvmcomm/kvmcomm/scripts" ]]; then
         cp -af "${SUPPORT_DIR}/packages/kvmcomm/kvmcomm/scripts/." "${stage_dir}/overlay/kvmcomm/scripts/"
+    fi
+    if [[ -d "${SUPPORT_DIR}/packages/kvmcomm/kvmcomm/edid" ]]; then
+        mkdir -p "${stage_dir}/overlay/kvmcomm/edid"
+        cp -af "${SUPPORT_DIR}/packages/kvmcomm/kvmcomm/edid/." "${stage_dir}/overlay/kvmcomm/edid/"
     fi
 
     # Stage the sshd drop-in that lets the root password set from the web UI work over SSH.

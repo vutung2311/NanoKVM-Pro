@@ -15,9 +15,16 @@ For each of the pattern's nine grey bands the script prints the captured Y
 next to what a full-range (0-255) and a limited-range (16-235) capture give.
 The shape of a mismatch tells the cause apart:
 
-  - matches "limited" or "full": the capture is right
+  - matches "full": capture and browser MJPEG display are both full-range
+    (0-255), levels are unshifted
+  - matches "limited": the capture pipeline feeds limited-range Y (16-235)
+    directly into a full-range JFIF JPEG -- MJPEG displays lifted blacks (16)
+    and dimmed whites (235), while H.264/H.265 require video_full_range_flag = 0
+    in SPS VUI (set by libvenc_vui.so) so browsers expand 16-235 to 0-255
   - every band low by the same ratio, white well under 235: the target dims
     its output (e.g. KDE's software dimming on an output without backlight)
+  - midtones steeply darker while black and white stay near expected: host
+    applied a linear (Gamma: 1.00) EDID profile
   - black and the first bands all equal: shadows clipped (range expanded twice)
 """
 import subprocess
